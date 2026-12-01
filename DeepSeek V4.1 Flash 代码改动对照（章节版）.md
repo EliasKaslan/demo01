@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash 代码改动对照（章节版）
 
-## 比较范围
+## 0. 比较范围
 
 本文按模块展开老基线到 **2026 年 11 月 27 日全专家训推一致验收版**的改动。
 
@@ -21,18 +21,18 @@
 
 ## 目录
 
-- [视觉与图文输入](#视觉与图文输入)
-- [Attention](#attention)
-- [mHC](#mhc)
-- [MoE](#moe)
-- [Engram](#engram)
-- [输出、采样与评分](#输出采样与评分)
-- [跨模块与 RL 运行时](#跨模块与-rl-运行时)
-- [复核与消融](#复核与消融)
+- [1. 视觉与图文输入](#1-视觉与图文输入)
+- [2. Attention](#2-attention)
+- [3. mHC](#3-mhc)
+- [4. MoE](#4-moe)
+- [5. Engram](#5-engram)
+- [6. 输出、采样与评分](#6-输出采样与评分)
+- [7. 跨模块与 RL 运行时](#7-跨模块与-rl-运行时)
+- [8. 复核与消融](#8-复核与消融)
 
-## 视觉与图文输入
+## 1. 视觉与图文输入
 
-### 图文前缀与回答起点
+### 1.1 图文前缀与回答起点
 
 让生成侧和 Actor 对同一条逻辑请求重建相同的图文序列。
 
@@ -52,7 +52,7 @@ rollout 按逻辑请求传递图文输入，关联展开后的输入与实际生
 
 数据集和 Actor 保留原图、视觉跨度、token 类型及回复位置。切微批、整理 batch 或恢复输入时，同时维护这些字段与 processor 元信息的对应关系。
 
-### 视觉线性投影
+### 1.2 视觉线性投影
 
 缩小视觉编码器进入主干模型之前的 BF16 位差。
 
@@ -72,7 +72,7 @@ patch 投影、QKV、Attention 输出投影和视觉 MLP 在两端可经过不�
 
 训练视觉线性提供参考路径。对照从同一份图像输入取得对应投影输出，确认位差是否在进入 Attention 之前产生。
 
-### 冻结视觉 Attention
+### 1.3 冻结视觉 Attention
 
 让训练侧视觉 Attention 的输出与推理侧批次不变路径一致。
 
@@ -94,9 +94,9 @@ patch 投影、QKV、Attention 输出投影和视觉 MLP 在两端可经过不�
 
 冻结视觉分支把单图 BF16 Q/K/V 整理为 TND，传入真实序列长度，调用 `torch.ops.batch_invariant_ops.npu_fused_infer_attention_score_batch_invariant`。该分支覆盖冻结视觉的前向。 [训练视觉 Attention](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/ops/npu/vision_flash_attention.py)
 
-## Attention
+## 2. Attention
 
-### RoPE 的位置与舍入
+### 2.1 RoPE 的位置与舍入
 
 让同一个历史 token 在 prefill、decode 与训练 CP 分段下使用同样的位置和旋转算术。
 
@@ -116,7 +116,7 @@ patch 投影、QKV、Attention 输出投影和视觉 MLP 在两端可经过不�
 
 使用训练 RoPE 算术作为参考。CP 按当前分段的全局起点取频率，跨段位置延续整条序列的编号。
 
-### BF16 主 KV 与索引键
+### 2.2 BF16 主 KV 与索引键
 
 让推理保存与训练精度相同的历史表示，同时保留分页读取和增量写入。
 
@@ -143,7 +143,7 @@ A5 原生推理把滑窗 KV 存为带 scale 的 FP8，把压缩 KV 和索引 K �
 
 训练 BF16 历史表示作为数值参考。训练 CP4 的 KV 仍按本地段与跨段前缀组织，融合算子如何消费这些前缀见本章的 CP4 小节。
 
-### 稀疏索引器的打分与选行
+### 2.3 稀疏索引器的打分与选行
 
 让推理按训练算术选中同样的历史位置。
 
@@ -165,7 +165,7 @@ A5 原生推理把滑窗 KV 存为带 scale 的 FP8，把压缩 KV 和索引 K �
 
 以训练打分及候选规则为参考。CP 分支对有效 Q 按真实长度生成索引，对为分块而补齐的 Q 提供融合算子可接受的索引；补齐位置由相应掩码排除在有效评分之外。 [训练 CP 实现](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py)
 
-### 大型 BF16 页池的单行写槽
+### 2.4 大型 BF16 页池的单行写槽
 
 修复只有一行更新时，decode 写入错误物理位置的边界问题。
 
@@ -191,7 +191,7 @@ A5 原生推理把滑窗 KV 存为带 scale 的 FP8，把压缩 KV 和索引 K �
 
 使用同一历史的整段训练前向作为数值参照。这个修复发生在推理分页缓存的写入边界。
 
-### 按物理行读取分页索引键
+### 2.5 按物理行读取分页索引键
 
 降低每次 decode 取索引 K 的开销。
 
@@ -215,7 +215,7 @@ A5 原生推理把滑窗 KV 存为带 scale 的 FP8，把压缩 KV 和索引 K �
 
 使用训练式打分与选行结果作参照。物理行读取优化发生在推理索引键的分页访问。
 
-### CP4 的 BSND 稀疏 Attention
+### 2.6 CP4 的 BSND 稀疏 Attention
 
 让上下文并行分段执行时，仍能用与整段前向相同的历史窗口。
 
@@ -240,9 +240,9 @@ A5 原生推理把滑窗 KV 存为带 scale 的 FP8，把压缩 KV 和索引 K �
 3. BSND `sparse_flash_mla` 接收这两类 KV、压缩 top-k、滑窗和 sink，以右下对齐保留段首对前一段窗口的访问。
 4. 反向保存前向输出和 softmax LSE，用同样的窗口及压缩参数调用 `sparse_flash_mla_grad`，返回 Q、KV 和 sink 梯度。 [基线 CP4](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/26542a18060d72a7346571ed69da980938023578/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py) · [最终 CP4](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py) · [训练前反向算子](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/ops/npu/sparse_attention.py)
 
-## mHC
+## 3. mHC
 
-### 残差混合前后处理
+### 3.1 残差混合前后处理
 
 对齐 Attention 和 MoE 等子层前后的残差混合算术。
 
@@ -262,7 +262,7 @@ A5 原生推理把滑窗 KV 存为带 scale 的 FP8，把压缩 KV 和索引 K �
 
 训练 BI 封装按块调用融合前向，保存反向需要的状态，分别使用 `mhc_pre_sinkhorn_premix_backward` 和 `mhc_post_backward`。 [训练 mHC](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/ops/npu/mhc.py)
 
-### 小批解码的物理行数
+### 3.2 小批解码的物理行数
 
 保留训练式 mHC 算术，减少单条和少量请求 decode 时处理的填充行。
 
@@ -284,9 +284,9 @@ A5 原生推理把滑窗 KV 存为带 scale 的 FP8，把压缩 KV 和索引 K �
 
 训练 BI 的前后处理用 128 行分块，尾块补齐后取有效行，作为本次小批 decode 对照的参考算术。 [训练分块](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/ops/npu/mhc.py)
 
-## MoE
+## 4. MoE
 
-### Router 输入、专家选择与权重归一化
+### 4.1 Router 输入、专家选择与权重归一化
 
 让同一个 token 选中相同专家，并给这些专家相同的权重。
 
@@ -308,7 +308,7 @@ RMSNorm 后何时转 BF16、gate 用什么精度、路由偏置在哪一步参�
 
 训练 gate、top-k 与归一化顺序作为参照。把专家选择和权重先对齐，再比较 grouped GEMM、激活及合并。
 
-### SwiGLU 截断与共享专家缩放
+### 4.2 SwiGLU 截断与共享专家缩放
 
 对齐选中专家之后的前向算术。
 
@@ -328,7 +328,7 @@ RMSNorm 后何时转 BF16、gate 用什么精度、路由偏置在哪一步参�
 
 训练激活和共享专家算术提供参照，专家矩阵乘沿用分组 GEMM。对照时固定输入和路由，核对合并前的专家结果。
 
-### 专家分派和槽位加权合并
+### 4.3 专家分派和槽位加权合并
 
 让两端在跨卡通信之后按相同的专家槽位顺序计算每个 token 的输出。
 
@@ -349,7 +349,7 @@ RMSNorm 后何时转 BF16、gate 用什么精度、路由偏置在哪一步参�
 
 训练沿用 AllToAll 分派和回收，最后在 token 来源 rank 合并。空专家分片如何保住同一合并算术，见下一节。 [训练分派器](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/distributed/expert_parallel/dispatcher.py)
 
-### 训练端的空专家分片
+### 4.4 训练端的空专家分片
 
 让收到零个本地专家 token 的 rank 仍能正确合并从远端返回的结果。
 
@@ -371,9 +371,9 @@ RMSNorm 后何时转 BF16、gate 用什么精度、路由偏置在哪一步参�
 
 双卡反例在修复前有 5,026 / 14,848 个 BF16 输出字不同，修复后输出、输入梯度和路由梯度逐位一致。 [训练修复提交](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/commit/191bd21) · [反例复核说明](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
-## Engram
+## 5. Engram
 
-### 第 1、14 层门控
+### 5.1 第 1、14 层门控
 
 对齐全专家模型两层 Engram 的门控乘积与归约。
 
@@ -395,9 +395,9 @@ RMSNorm 后何时转 BF16、gate 用什么精度、路由偏置在哪一步参�
 
 训练门控算术作为参考。全量权重加载恢复对应两层，主存 Engram 查找表冻结。该项的证据来自带 Engram 的全量模型和真实权重探针。 [全量模型报告](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
-## 输出、采样与评分
+## 6. 输出、采样与评分
 
-### 有效输出词表
+### 6.1 有效输出词表
 
 让两端在相同的可生成 token 集合上归一化。
 
@@ -417,7 +417,7 @@ RMSNorm 后何时转 BF16、gate 用什么精度、路由偏置在哪一步参�
 
 Actor 对同一个占位词使用相同输出掩码。计算 entropy 时，该词贡献按零处理，避免出现非有限值。
 
-### 采样轨迹与固定历史重放
+### 6.2 采样轨迹与固定历史重放
 
 让逐 token 比较来自同一个逻辑请求和同一条已选轨迹。
 
@@ -437,7 +437,7 @@ rollout 用逻辑请求粒度的种子驱动采样，保留实际生成的回答
 
 Actor 按 rollout 返回的 token 与回答位置评分，跟踪当前策略版本，供同轨迹对照和在线验收使用。
 
-### Actor 的已选 token 评分与反向
+### 6.3 Actor 的已选 token 评分与反向
 
 让 Actor 对 rollout 选中的 token 独立打出相同的原始 FP32 分数。
 
@@ -458,7 +458,7 @@ vLLM V2 的 `compute_token_logprobs` 作为已选 token 的参考评分实现，
 - 将 Actor 自身 logits 与 INT64 标签交给 `compute_token_logprobs`。
 - 反向以 FP32 softmax 计算 `one_hot(label) − softmax(logits)`，乘上游梯度后转回 logits dtype。 [Actor 评分和反向](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/utils/dsv41_logprob.py)
 
-### CP 本地评分
+### 6.4 CP 本地评分
 
 减少训练侧为评分而跨卡搬运整张词表 logits 的开销。
 
@@ -479,7 +479,7 @@ rollout 按实际生成位置提供逐 token 分数，作为训练汇集后的�
 1. 在全序列上先把标签对齐到下一个 token，再切到 CP 本地。
 2. 各 rank 用本地 logits 计算已选 token 的分数，通过 `all_gather_tensor_autograd` 按序汇集，同时保留反向通路。 [CP 本地评分](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/utils/dsv41_logprob.py)
 
-### 真实 loss 入口的零位差验收
+### 6.5 真实 loss 入口的零位差验收
 
 让验收覆盖 Actor 真正参与训练的独立前向。
 
@@ -499,9 +499,9 @@ rollout 按实际生成位置提供逐 token 分数，作为训练汇集后的�
 
 从实际 loss 入口取得 Actor 的带梯度评分，按回答 mask 与 rollout 逐位比较，并记录有效 token 数及位差数。 [验收口径与结果](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
-## 跨模块与 RL 运行时
+## 7. 跨模块与 RL 运行时
 
-### 通用 BI 注册与确定性等级
+### 7.1 通用 BI 注册与确定性等级
 
 让批大小、请求顺序或模板形状变化时，仍能使用约定的确定性执行路径。
 
@@ -526,7 +526,7 @@ rollout 按实际生成位置提供逐 token 分数，作为训练汇集后的�
 
 训练验收 worker 设置并读回等级 3。冻结视觉、mHC 和稀疏 Attention 的具体算子接口分别见各模块。
 
-### 全量专家按归属加载
+### 7.2 全量专家按归属加载
 
 让 384 专家的训练启动落在可用主存范围内。
 
@@ -546,7 +546,7 @@ rollout 按实际生成位置提供逐 token 分数，作为训练汇集后的�
 
 专家投影先在 meta 设备声明，在确定 EP 归属后物化、加载对应本地切片。导出也按持有的分片组织，以便推理端加载。 [训练加载与导出实现](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py)
 
-### 策略更新与敏感权重同步
+### 7.3 策略更新与敏感权重同步
 
 让下一次 rollout 和 Actor 都基于同一个刚更新的策略版本。
 
@@ -566,7 +566,7 @@ rollout 按实际生成位置提供逐 token 分数，作为训练汇集后的�
 
 按分片导出专家参数，保留 mHC、router 和 sink 等敏感参数的精度。将实际优化器更新后的版本及其导出结果对应到推理同步记录。 [训练分片导出](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py) · [权重同步验收](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
-### 推理休眠与显存复用
+### 7.4 推理休眠与显存复用
 
 让训练更新阶段能复用推理侧释放的设备显存。
 
@@ -586,7 +586,7 @@ rollout 结束进入休眠时，设备内存备份、卸载及等待都会占用
 
 Actor 按 RL 调度的显存交接时机进入训练。主机内存和激活保留策略见后两节。
 
-### Actor 主机内存策略
+### 7.5 Actor 主机内存策略
 
 将关闭透明大页的实验限制在训练 Actor 进程。
 
@@ -606,7 +606,7 @@ Actor 按 RL 调度的显存交接时机进入训练。主机内存和激活保�
 
 Actor 支持选择关闭本进程透明大页。85 步自然 EOS 配方启用了该开关、CP 本地评分及关闭整层重算。组合结果按实际配置报告。 [Actor 内存开关](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py) · [运行时性能记录](DeepSeek%20V4.1%20Flash%20性能优化.md)
 
-### 整层激活重算
+### 7.6 整层激活重算
 
 在显存允许时降低反向阶段的重复前向成本。
 
@@ -630,7 +630,7 @@ Actor 支持选择关闭本进程透明大页。85 步自然 EOS 配方启用了
 - 三个采样节点测得的最高单卡训练显存从 57,814 升至 83,942 MiB。
 - 这里的耗时是组合对照，显存是这些节点的观测值。 [长序列性能与显存实测](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
-## 复核与消融
+## 8. 复核与消融
 
 复核 Attention 时，依次锁定位置、KV 写槽与读回字、选中的历史行、最后的 Attention 输出。
 
