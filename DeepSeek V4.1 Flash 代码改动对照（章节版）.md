@@ -9,15 +9,32 @@
 
 **BI** 是批次不变性，同一个请求换批或换顺序时仍得到一致的结果。**PD** 是 prefill 与 decode 的一致性，要求同一段历史整段输入和逐 token 输入时，对应位置的结果一致。**CP** 沿序列切分上下文，**EP** 把专家分到不同设备，**DP** 让多个推理副本处理不同请求。
 
-**从图文输入到下一策略版本**
+**1127 基线的共卡 RL 流程**
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    wrappingWidth: 282
+    rankSpacing: 23
+  themeVariables:
+    fontFamily: "system-ui, sans-serif"
+    fontSize: 16px
+    clusterBkg: "transparent"
+    clusterBorder: "#8996a3"
+---
 flowchart TB
-    accTitle: 训推对齐的三处检查
-    accDescr: 核对输入、前向及评分，完成更新后用下一策略版本再次生成。
-    A["输入相同<br/>原图、展开 ID、回答历史与策略版本"] --> B["前向对齐<br/>逐模块核对首个位差"]
-    B --> C["评分对齐<br/>在实际 loss 入口比较两份 FP32 分数"]
-    C --> D["Actor 更新并同步权重<br/>下一策略版本重新生成并验证"]
+    accTitle: 1127 基线 · 共卡 RL 整步流程
+    accDescr: 原生 A5 基线从图文取图、在线采样和 Actor 更新，到权重同步和下一轮生成。
+    D["图文请求&nbsp;&nbsp;<br/>通用取图与聊天模板&nbsp;&nbsp;"]
+    D --> I["推理 · 原生 A5 rollout&nbsp;&nbsp;<br/>展开图像占位，在线采样&nbsp;&nbsp;"]:::inferStep
+    I --> A["训练 · Actor&nbsp;&nbsp;<br/>按实际回答 ID 评分并更新&nbsp;&nbsp;"]:::trainStep
+    A --> S["共卡交接&nbsp;&nbsp;<br/>恢复推理权重并同步，再恢复 KV&nbsp;&nbsp;"]
+    S --> N["下一轮 rollout&nbsp;&nbsp;<br/>使用已加载的策略&nbsp;&nbsp;"]:::inferStep
+    classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
+    classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
+    classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
 ```
 
 ### 对照提交
@@ -53,7 +70,7 @@ flowchart TB
 | 跨模块与 RL 运行时 | BI、确定性等级 | 其它（两侧统一执行约束） | 沿用已有 BI，在验收 worker 设置并核对确定性等级 3。 |
 | 跨模块与 RL 运行时 | 专家加载、权重同步、休眠和主存 | 其它（分片、策略版本和资源交接） | 按归属加载和同步权重，保存敏感参数精度，按阶段管理显存与主存。 |
 
-各小节展示最新代码的两条路径，左侧是训练，右侧是推理。图下方标出该步骤的位差来源或检查项。
+全文图示以 1127 原生 A5 基线为准。双栏图左侧是训练，右侧是推理，底部标出基线中的位差来源或检查项。
 
 ## 1. 视觉与图文输入
 
@@ -75,17 +92,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 1.1 图文前缀与回答起点的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 对照。模板换行或图像缩放不同。会改变 token、patch 或回答起点
+    accTitle: 1127 基线 · 1.1 图文前缀与回答起点
+    accDescr: 左侧为基线训练，右侧为基线推理。输入检查。提前缩放可能改变 patch 或网格。两侧展开位置不同会偏移回答起点。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["套用同一聊天模板<br/>拼接角色、文本和图片占位"] --> T2["processor 缩放、补边并切块<br/>得到 BF16 patch 和网格"] --> T3["按网格展开图片 token<br/>拼接 rollout 的实际回答"]
+        T1["聊天模板拼接角色、文本和图片占位&nbsp;&nbsp;<br/>通用入口取图&nbsp;&nbsp;"] --> T2["FSDPTurbo processor 切 patch&nbsp;&nbsp;<br/>按网格展开图像占位&nbsp;&nbsp;"] --> T3["将展开前缀和实际回答交给 Actor&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["套用同一模板<br/>每张图先用 1 个占位 token"] --> I2["vLLM processor 缩放、补边并切块<br/>得到 BF16 patch 和网格"] --> I3["按网格替换占位 token<br/>从展开后的前缀开始生成"]
+        I1["通用入口取图&nbsp;&nbsp;<br/>紧凑提示每张图保留 1 个占位&nbsp;&nbsp;"] --> I2["vLLM processor 生成 patch 与网格&nbsp;&nbsp;<br/>按网格替换占位 token&nbsp;&nbsp;"] --> I3["用展开前缀生成并回传回答 ID&nbsp;&nbsp;"]
     end
-    B["<b>1127 对照</b><br/>模板换行或图像缩放不同<br/>会改变 token、patch 或回答起点"]:::check
+    B["<b>输入检查</b>&nbsp;&nbsp;<br/>提前缩放可能改变 patch 或网格&nbsp;&nbsp;<br/>两侧展开位置不同会偏移回答起点&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -125,17 +142,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 1.2 视觉线性投影的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。推理原先走 F.linear。投影可能因算子分派和舍入出现位差
+    accTitle: 1127 基线 · 1.2 视觉线性投影
+    accDescr: 左侧为基线训练，右侧为基线推理。投影位差来源。即使输入和权重相同。两端实际内核和舍入仍可能有差异。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["读取 BF16 视觉激活"] --> T2["通过 nn.Linear 在 NPU 做视觉投影"] --> T3["输出 patch、QKV 等投影结果"]
+        T1["读取 BF16 视觉输入&nbsp;&nbsp;"] --> T2["训练视觉塔调用 nn.Linear&nbsp;&nbsp;"] --> T3["输出 patch、QKV 等投影结果&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["读取同一 BF16 视觉激活"] --> I2["对齐分支调用 torch_npu.npu_linear"] --> I3["输出对应的视觉投影结果"]
+        I1["读取 BF16 视觉输入&nbsp;&nbsp;"] --> I2["推理视觉塔调用原生 nn.Linear&nbsp;&nbsp;<br/>经 F.linear 及推理侧算子分派&nbsp;&nbsp;"] --> I3["输出 patch、QKV 等投影结果&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>推理原先走 F.linear<br/>投影可能因算子分派和舍入出现位差"]:::check
+    B["<b>投影位差来源</b>&nbsp;&nbsp;<br/>即使输入和权重相同&nbsp;&nbsp;<br/>两端实际内核和舍入仍可能有差异&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -175,17 +192,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 1.3 冻结视觉 Attention的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。训练使用 FlashAttentionScore 路径。归约顺序可使同一段视觉输出出现位差
+    accTitle: 1127 基线 · 1.3 冻结视觉 Attention
+    accDescr: 左侧为基线训练，右侧为基线推理。算子分叉点。训练和推理使用各自的融合实现。归约顺序可能引入位差。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["整理冻结视觉塔的 BF16 QKV"] --> T2["转 TND，传入真实长度和双向可见范围"] --> T3["执行 BI 推理融合 Attention"]
+        T1["整理冻结视觉塔的 BF16 Q/K/V&nbsp;&nbsp;"] --> T2["以整张图为双向可见序列&nbsp;&nbsp;"] --> T3["npu_fusion_attention&nbsp;&nbsp;<br/>走 FlashAttentionScore&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["整理视觉塔的 BF16 QKV"] --> I2["按 TND 和真实长度处理图像序列"] --> I3["执行原有 BI 推理融合 Attention"]
+        I1["整理视觉塔的 BF16 Q/K/V&nbsp;&nbsp;"] --> I2["以整张图为双向可见序列&nbsp;&nbsp;"] --> I3["启用 BI 时走推理融合 Attention&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>训练使用 FlashAttentionScore 路径<br/>归约顺序可使同一段视觉输出出现位差"]:::check
+    B["<b>算子分叉点</b>&nbsp;&nbsp;<br/>训练和推理使用各自的融合实现&nbsp;&nbsp;<br/>归约顺序可能引入位差&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -214,22 +231,40 @@ flowchart TB
 顺着一次 decode 看，先用位置旋转 Q/K，再把新的 KV 写到缓存。索引器用 index K 选历史位置，主 Attention 用这些位置读取主 KV。训练 CP4 还要让本段 Q 看到全局上正确的历史前缀。
 
 <details>
-<summary>本章总览图 · 一次 decode 中的两条历史读取路径</summary>
+<summary>1127 基线总览 · Attention 的历史读取路径</summary>
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    wrappingWidth: 282
+    rankSpacing: 23
+  themeVariables:
+    fontFamily: "system-ui, sans-serif"
+    fontSize: 16px
+    clusterBkg: "transparent"
+    clusterBorder: "#8996a3"
+---
 flowchart TB
-    accTitle: 主 KV 与索引 K 在稀疏注意力中的分工
-    accDescr: BF16 主 KV 提供注意力输入，独立的索引 K 提供所选压缩历史位置。
-    P["当前 token 和全局位置"] --> R["训练式 RoPE"]
-    P --> QI["Indexer 的查询、索引键及头权重"]
-    R --> Q["主 Attention 的 Q"]
-    R --> W["增量写入 BF16 主 KV 页"]
-    QI --> IK["BF16 索引 K 页"]
-    QI --> SEL["训练式打分、可见范围和 Top-k"]
-    IK --> SEL
-    SEL -->|"有序压缩历史位置"| S["CANN SparseFlashMla"]
-    W -->|"滑窗及压缩主 KV"| S
-    Q --> S
+    accTitle: 1127 基线 · Attention 的两条历史读取路径
+    accDescr: 左侧为基线训练，右侧为基线推理。基线分叉点。旋转算术、历史精度和可见行组织均可不同。
+    subgraph TRAIN["训练侧"]
+        direction TB
+        T1["由 CP 位置产生 Q/K 旋转系数&nbsp;&nbsp;"] --> T2["从 BF16 历史选行&nbsp;&nbsp;<br/>汇集 KV 给本段 Q&nbsp;&nbsp;"] --> T3["用 BSND 做稀疏 Attention&nbsp;&nbsp;"]
+    end
+    subgraph INFER["推理侧"]
+        direction TB
+        I1["RoPE 旋转并写入 A5 打包页&nbsp;&nbsp;"] --> I2["量化 Lightning Indexer 选行&nbsp;&nbsp;"] --> I3["混合精度 Attention 读取分页历史&nbsp;&nbsp;"]
+    end
+    B["<b>基线分叉点</b>&nbsp;&nbsp;<br/>旋转算术、历史精度和可见行组织均可不同&nbsp;&nbsp;"]:::check
+    TRAIN -.-> B
+    INFER -.-> B
+    class T1,T2,T3 trainStep
+    class I1,I2,I3 inferStep
+    classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
+    classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
+    classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
 ```
 
 </details>
@@ -250,17 +285,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 2.1 RoPE 的位置与舍入的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。YaRN 除法顺序不同。推理 1 / (factor × freq)。训练 (1 / freq) / factor。旋转舍入也可改变 Q/K 的位值
+    accTitle: 1127 基线 · 2.1 RoPE 的位置与舍入
+    accDescr: 左侧为基线训练，右侧为基线推理。旋转位差来源。YaRN 的除法次序和 Q/K 旋转实现不同。差异可以跟随 K 缓存到下一次解码。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["由 CP 段起点得到全局 token 位置"] --> T2["按训练顺序计算 YaRN 频率和旋转系数"] --> T3["用 FP32 旋转 Q/K，再回写 BF16"]
+        T1["按 CP 段的全局位置取系数&nbsp;&nbsp;"] --> T2["YaRN 为 (1 / freq) / factor&nbsp;&nbsp;<br/>构造复数旋转系数&nbsp;&nbsp;"] --> T3["用训练的复数旋转更新 Q/K&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["用请求中的绝对 token 位置"] --> I2["复用训练式 YaRN 顺序和旋转系数"] --> I3["用 FP32 旋转 Q/K，再写入 BF16 K 缓存"]
+        I1["按请求中的 token 位置查表&nbsp;&nbsp;"] --> I2["YaRN 为 1 / (factor × freq)&nbsp;&nbsp;<br/>预先构造 cos / sin&nbsp;&nbsp;"] --> I3["用 npu_rotary_mul 旋转 Q/K&nbsp;&nbsp;<br/>更新推理的 K 缓存&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>YaRN 除法顺序不同<br/>推理 1 / (factor × freq)<br/>训练 (1 / freq) / factor<br/>旋转舍入也可改变 Q/K 的位值"]:::check
+    B["<b>旋转位差来源</b>&nbsp;&nbsp;<br/>YaRN 的除法次序和 Q/K 旋转实现不同&nbsp;&nbsp;<br/>差异可以跟随 K 缓存到下一次解码&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -302,17 +337,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 2.2 BF16 主 KV 与索引键的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。推理使用打包 FP8 / FP4 缓存。量化会改变打分或主 KV 读值
+    accTitle: 1127 基线 · 2.2 BF16 主 KV 与索引键
+    accDescr: 左侧为基线训练，右侧为基线推理。缓存精度分叉点。主 KV 量化会改变读取值。索引 K 量化还可能改变所选历史行。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["生成 BF16 主 KV 与独立索引键"] --> T2["根据当前位置约束可见历史"] --> T3["读取 BF16 历史做稀疏 Attention"]
+        T1["生成 BF16 主 KV 和独立索引 K&nbsp;&nbsp;"] --> T2["保留可见的 BF16 历史&nbsp;&nbsp;"] --> T3["选行后读取主 KV 做稀疏 Attention&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["分别存入 BF16 滑窗、压缩和索引页池"] --> I2["索引器选行，页表定位主 KV"] --> I3["读取 BF16 历史做稀疏 Attention"]
+        I1["滑窗 KV 写入打包 FP8 页&nbsp;&nbsp;"] --> I2["压缩 KV 与索引 K 写入打包 FP4 页&nbsp;&nbsp;"] --> I3["索引器选行，混合精度 Attention 读页&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>推理使用打包 FP8 / FP4 缓存<br/>量化会改变打分或主 KV 读值"]:::check
+    B["<b>缓存精度分叉点</b>&nbsp;&nbsp;<br/>主 KV 量化会改变读取值&nbsp;&nbsp;<br/>索引 K 量化还可能改变所选历史行&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -354,17 +389,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 2.3 稀疏索引器的打分与选行的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。推理使用量化 Lightning Indexer。分数变化可能换掉 Top-k 的历史行
+    accTitle: 1127 基线 · 2.3 稀疏索引器的打分与选行
+    accDescr: 左侧为基线训练，右侧为基线推理。选行分叉点。键精度和候选规则可能改变边界分数。从而替换 Top-k 中的历史行。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["从 BF16 索引键读取可见历史"] --> T2["在 FP32 做逐头点积、ReLU 和加权求和"] --> T3["屏蔽不可见行，选出 Top-k"]
+        T1["从 BF16 索引 K 读取可见历史&nbsp;&nbsp;"] --> T2["逐头算点积、ReLU 与加权分数&nbsp;&nbsp;"] --> T3["应用可见范围，选出历史 Top-k&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["通过页表读取 BF16 索引键"] --> I2["按训练的 FP32 顺序计算分数"] --> I3["用候选掩码筛选，再输出 Top-k 位置"]
+        I1["把索引 K 量化到 A5 打包页&nbsp;&nbsp;"] --> I2["量化 Lightning Indexer 打分&nbsp;&nbsp;<br/>按层生成或使用候选块&nbsp;&nbsp;"] --> I3["输出给主 Attention 的历史位置&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>推理使用量化 Lightning Indexer<br/>分数变化可能换掉 Top-k 的历史行"]:::check
+    B["<b>选行分叉点</b>&nbsp;&nbsp;<br/>键精度和候选规则可能改变边界分数&nbsp;&nbsp;<br/>从而替换 Top-k 中的历史行&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -408,20 +443,20 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 2.4 大型 BF16 页池的单行写槽的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。BF16 写槽差异。大型页池的旧写入路径可能落到页首。下一次 decode 会从目标行读到旧值
+    accTitle: 1127 基线 · 2.4 大型 BF16 页池的单行写槽
+    accDescr: 左侧为基线训练，右侧为基线推理。写槽检查。大页池 BF16 探针中，SK 曾写入页首。该现象对应非打包写入分支。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["计算 token 的全局历史位置"] --> T2["把新 KV 放到对应的序列位置"] --> T3["稀疏 Attention 按该位置取历史"]
+        T1["把新 KV 保存在对应的序列位置&nbsp;&nbsp;"] --> T2["按可见范围读取历史&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["把页号和页内偏移换成绝对行号"] --> I2["在适用的 BF16 页池写入目标物理行"] --> I3["下一次 decode 按页表读同一行"]
+        I1["页表给出页号和页内槽位&nbsp;&nbsp;"] --> I2["A5 打包分支按扁平槽写入&nbsp;&nbsp;<br/>非打包分支使用 SK 二维坐标&nbsp;&nbsp;"] --> I3["下一次 decode 按页表读回&nbsp;&nbsp;"]
     end
-    B["<b>BF16 写槽差异</b><br/>大型页池的旧写入路径可能落到页首<br/>下一次 decode 会从目标行读到旧值"]:::check
+    B["<b>写槽检查</b>&nbsp;&nbsp;<br/>大页池 BF16 探针中，SK 曾写入页首&nbsp;&nbsp;<br/>该现象对应非打包写入分支&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
-    class T1,T2,T3 trainStep
+    class T1,T2 trainStep
     class I1,I2,I3 inferStep
     classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
     classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
@@ -458,20 +493,20 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 2.5 按物理行读取分页索引键的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。性能检查。优化的是分页取行和类型转换。核对物理行集合、分数和 Top-k 位置
+    accTitle: 1127 基线 · 2.5 按物理行读取分页索引键
+    accDescr: 左侧为基线训练，右侧为基线推理。取键分叉点。训练按序列取 BF16 键。推理按页读打包键和量化比例。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["从本地历史选出目标索引键行"] --> T2["把选中的 BF16 键转为 FP32"] --> T3["送入参考索引打分"]
+        T1["按序列位置取得 BF16 索引 K&nbsp;&nbsp;"] --> T2["在训练打分路径消费这些键&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["按页表和步长定位同一批物理行"] --> I2["支持的布局用 Triton 直接读 BF16<br/>并输出 FP32"] --> I3["其它布局走通用读取，再打分"]
+        I1["通过页表定位打包索引键和 scale&nbsp;&nbsp;"] --> I2["量化 Lightning Indexer 读取并打分&nbsp;&nbsp;"] --> I3["按源层或消费层的候选块规则选行&nbsp;&nbsp;"]
     end
-    B["<b>性能检查</b><br/>优化的是分页取行和类型转换<br/>核对物理行集合、分数和 Top-k 位置"]:::check
+    B["<b>取键分叉点</b>&nbsp;&nbsp;<br/>训练按序列取 BF16 键&nbsp;&nbsp;<br/>推理按页读打包键和量化比例&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
-    class T1,T2,T3 trainStep
+    class T1,T2 trainStep
     class I1,I2,I3 inferStep
     classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
     classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
@@ -502,17 +537,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 2.6 CP4 的 BSND 稀疏 Attention的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。训练若把物理 padding 算入有效长度。或混用两套坐标，就会选错历史行
+    accTitle: 1127 基线 · 2.6 CP4 的 BSND 稀疏 Attention
+    accDescr: 左侧为基线训练，右侧为基线推理。可见范围检查。训练的分段、补齐和压缩坐标。须与推理页表中的实际历史位置对应。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["保留本 CP 段的 Q<br/>AllGather 汇集各段 KV"] --> T2["按真实前缀和压缩坐标筛出有效行<br/>构造 BSND 输入"] --> T3["CANN 前向返回输出和 LSE<br/>反向复用这些状态"]
+        T1["每个 CP rank 保留本段 Q&nbsp;&nbsp;<br/>AllGather 汇集所需的 KV 历史&nbsp;&nbsp;"] --> T2["按原有位置和窗口生成索引&nbsp;&nbsp;<br/>构造 BSND 输入&nbsp;&nbsp;"] --> T3["稀疏 Attention 前向并执行反向&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["保留当前请求的 Q<br/>KV 存在分页缓存"] --> I2["按请求历史和页表找同一批有效行"] --> I3["以 PA_BBND 输入执行稀疏 Attention"]
+        I1["以请求元数据确定位置与长度&nbsp;&nbsp;"] --> I2["通过页表和压缩索引取历史&nbsp;&nbsp;"] --> I3["执行 A5 分页稀疏 Attention&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>训练若把物理 padding 算入有效长度<br/>或混用两套坐标，就会选错历史行"]:::check
+    B["<b>可见范围检查</b>&nbsp;&nbsp;<br/>训练的分段、补齐和压缩坐标&nbsp;&nbsp;<br/>须与推理页表中的实际历史位置对应&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -546,18 +581,40 @@ CP4 把一条长序列切成四段，各 rank 只计算本段 Q。分段改变�
 这一章有两个独立变化。第一项统一子层前后的残差混合算术，第二项减少 decode 为满足算子形状要求而补齐的 token 行。
 
 <details>
-<summary>本章总览图 · 子层前后的残差混合</summary>
+<summary>1127 基线总览 · 子层前后的残差混合</summary>
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    wrappingWidth: 282
+    rankSpacing: 23
+  themeVariables:
+    fontFamily: "system-ui, sans-serif"
+    fontSize: 16px
+    clusterBkg: "transparent"
+    clusterBorder: "#8996a3"
+---
 flowchart TB
-    accTitle: mHC 前处理、子层与后处理
-    accDescr: 前处理产生子层输入和混合系数，后处理接收原残差和子层输出。
-    X["多路残差"] --> P["CANN mHC pre"]
-    P -->|"子层输入"| L["Attention 或 FFN"]
-    L -->|"子层输出"| O["CANN mHC post"]
-    P -->|"供后处理使用的系数"| O
-    X -->|"原残差"| O
-    O --> N["下一组残差"]
+    accTitle: 1127 基线 · mHC 残差混合的算子分工
+    accDescr: 左侧为基线训练，右侧为基线推理。基线分叉点。前后处理算子和输入行组织有差别。
+    subgraph TRAIN["训练侧"]
+        direction TB
+        T1["按训练序列调用 mHC pre&nbsp;&nbsp;"] --> T2["运行 Attention 或 FFN&nbsp;&nbsp;"] --> T3["mHC post 混回残差并准备反向&nbsp;&nbsp;"]
+    end
+    subgraph INFER["推理侧"]
+        direction TB
+        I1["按推理批调用 HcPreV3&nbsp;&nbsp;"] --> I2["运行 Attention 或 FFN&nbsp;&nbsp;"] --> I3["HcPost 混回残差&nbsp;&nbsp;"]
+    end
+    B["<b>基线分叉点</b>&nbsp;&nbsp;<br/>前后处理算子和输入行组织有差别&nbsp;&nbsp;"]:::check
+    TRAIN -.-> B
+    INFER -.-> B
+    class T1,T2,T3 trainStep
+    class I1,I2,I3 inferStep
+    classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
+    classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
+    classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
 ```
 
 </details>
@@ -578,17 +635,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 3.1 残差混合前后处理的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。推理旧 HcPre/HcPost 归约及舍入不同。位差随残差传到后续层
+    accTitle: 1127 基线 · 3.1 残差混合前后处理
+    accDescr: 左侧为基线训练，右侧为基线推理。残差位差来源。pre / post 采用不同算子。归约或舍入差异会随残差传到后续层。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["固定顺序做 mHC pre<br/>得到混合输入和回填系数"] --> T2["运行 Attention 或 FFN"] --> T3["用 mHC post 混回残差<br/>保留反向所需状态"]
+        T1["用 mHC pre 得到混合输入和系数&nbsp;&nbsp;"] --> T2["运行 Attention 或 FFN&nbsp;&nbsp;"] --> T3["mHC post 混回残差，并保留反向状态&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["按训练式顺序做 mHC pre"] --> I2["运行对应的 Attention 或 FFN"] --> I3["用训练式 mHC post 混回残差"]
+        I1["用 HcPreV3 得到混合输入和系数&nbsp;&nbsp;"] --> I2["运行 Attention 或 FFN&nbsp;&nbsp;"] --> I3["用 HcPost 混回残差&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>推理旧 HcPre/HcPost 归约及舍入不同<br/>位差随残差传到后续层"]:::check
+    B["<b>残差位差来源</b>&nbsp;&nbsp;<br/>pre / post 采用不同算子&nbsp;&nbsp;<br/>归约或舍入差异会随残差传到后续层&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -628,20 +685,20 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 3.2 小批解码的物理行数的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。性能检查。缩减算子处理的物理填充。验收逐 token 有效输出与对齐参考相同
+    accTitle: 1127 基线 · 3.2 小批解码的物理行数
+    accDescr: 左侧为基线训练，右侧为基线推理。性能检查。训练按序列段组织，推理按小批组织。有效 token 数与设备工作量需分别观察。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["BI pre 把有效 token 补到 128 行"] --> T2["按固定顺序计算 mHC"] --> T3["截回有效行送入后续子层"]
+        T1["按训练段向 mHC 传入序列激活&nbsp;&nbsp;"] --> T2["计算混合输入和残差&nbsp;&nbsp;<br/>保留反向所需数据&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["以 4 个有效 token 为例"] --> I2["适用的 A5 路径按 pre 4 行、post 16 行运行"] --> I3["回收有效行，单块直接写结果"]
+        I1["小批 decode 交给原生 HcPreV3&nbsp;&nbsp;"] --> I2["算子按输入行数做设备 tiling&nbsp;&nbsp;"] --> I3["原生 HcPost 计算返回的活跃行&nbsp;&nbsp;"]
     end
-    B["<b>性能检查</b><br/>缩减算子处理的物理填充<br/>验收逐 token 有效输出与对齐参考相同"]:::check
+    B["<b>性能检查</b>&nbsp;&nbsp;<br/>训练按序列段组织，推理按小批组织&nbsp;&nbsp;<br/>有效 token 数与设备工作量需分别观察&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
-    class T1,T2,T3 trainStep
+    class T1,T2 trainStep
     class I1,I2,I3 inferStep
     classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
     classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
@@ -667,20 +724,40 @@ flowchart TB
 把一个 token 从 router 追到输出，可以依次核对选中的专家 ID、路由权重、未加权的专家输出和通信回收后的合并结果。
 
 <details>
-<summary>本章总览图 · 不同的跨卡通信，共同的槽位加权约定</summary>
+<summary>1127 基线总览 · 专家分派和加权</summary>
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    wrappingWidth: 282
+    rankSpacing: 23
+  themeVariables:
+    fontFamily: "system-ui, sans-serif"
+    fontSize: 16px
+    clusterBkg: "transparent"
+    clusterBorder: "#8996a3"
+---
 flowchart TB
-    accTitle: 训练和推理的 MoE 分派与加权
-    accDescr: 路由产生专家槽和权重，两侧用不同的通信方式收回专家结果，再按源 token 的槽位加权。
-    R["Router 产出专家 ID、权重和原槽顺序"]
-    R --> T["训练 AllToAll 分派<br/>本地专家计算"]
-    R --> I["推理固定 AllGather 分派<br/>本地专家计算"]
-    T --> TR["AllToAll 回收至来源 rank"]
-    I --> IR["还原未加权 BF16 槽<br/>整数 ReduceScatter"]
-    TR --> C["来源侧按原专家槽做 FP32 加权"]
-    IR --> C
-    C --> M["应用路由缩放并合并共享专家输出"]
+    accTitle: 1127 基线 · MoE 的专家分派和加权
+    accDescr: 左侧为基线训练，右侧为基线推理。基线分叉点。专家选择与加权各用一套原生路径。
+    subgraph TRAIN["训练侧"]
+        direction TB
+        T1["Router 选出专家并得到权重&nbsp;&nbsp;"] --> T2["AllToAll 分派并计算本地专家&nbsp;&nbsp;"] --> T3["回传输出后按来源槽位加权&nbsp;&nbsp;"]
+    end
+    subgraph INFER["推理侧"]
+        direction TB
+        I1["按原生 Router 和通信策略分派&nbsp;&nbsp;"] --> I2["计算本地专家及共享分支&nbsp;&nbsp;"] --> I3["按该通信分支加权与跨 rank 归并&nbsp;&nbsp;"]
+    end
+    B["<b>基线分叉点</b>&nbsp;&nbsp;<br/>专家选择与加权各用一套原生路径&nbsp;&nbsp;"]:::check
+    TRAIN -.-> B
+    INFER -.-> B
+    class T1,T2,T3 trainStep
+    class I1,I2,I3 inferStep
+    classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
+    classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
+    classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
 ```
 
 </details>
@@ -701,17 +778,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 4.1 Router 输入、专家选择与权重归一化的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。Router 输入舍入或打分实现有差异。可改变专家 ID 或槽位权重
+    accTitle: 1127 基线 · 4.1 Router 输入、专家选择与权重归一化
+    accDescr: 左侧为基线训练，右侧为基线推理。路由检查。核对 Router 输入、专家 ID 与权重。Top-k 边界位差可改变分派。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["按 BF16 RMSNorm 边界取 Router 输入"] --> T2["FP32 计算稳定的 sqrt-softplus 分数"] --> T3["带偏置选 Top-k，用原分数归一化"]
+        T1["Router 将输入投影为 logits&nbsp;&nbsp;"] --> T2["常规路由用 sqrt-softplus 算分&nbsp;&nbsp;"] --> T3["偏置用于选专家&nbsp;&nbsp;<br/>原分数用于归一化和缩放&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["对齐 RMSNorm 输出的 BF16 边界"] --> I2["FP32 按训练顺序计算同一分数"] --> I3["带偏置选 Top-k，用原分数归一化"]
+        I1["按原生分支把激活交给 Router&nbsp;&nbsp;"] --> I2["原生融合或通用 Top-k 路径&nbsp;&nbsp;<br/>按配置计算分数和专家 ID&nbsp;&nbsp;"] --> I3["将路由权重交给专家合并&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>Router 输入舍入或打分实现有差异<br/>可改变专家 ID 或槽位权重"]:::check
+    B["<b>路由检查</b>&nbsp;&nbsp;<br/>核对 Router 输入、专家 ID 与权重&nbsp;&nbsp;<br/>Top-k 边界位差可改变分派&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -751,17 +828,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 4.2 SwiGLU 截断与共享专家缩放的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。先缩放、先舍入或先相加的次序不同。会改变 FFN 的输出位值
+    accTitle: 1127 基线 · 4.2 SwiGLU 截断与共享专家缩放
+    accDescr: 左侧为基线训练，右侧为基线推理。激活位差来源。核对截断与乘法的 dtype 和舍入点。再核对路由缩放与共享输出的合并位置。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["专家计算 Gate 和 Up 投影"] --> T2["适用路径在 FP32 截断并做 SwiGLU，再转回 BF16"] --> T3["共享专家按约定位置缩放，再与路由项合并"]
+        T1["专家分组 GEMM 生成 Gate 和 Up&nbsp;&nbsp;"] --> T2["基线 A5 配方启用融合截断 SwiGLU&nbsp;&nbsp;"] --> T3["完成 SwiGLU，再合入共享专家贡献&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["同样计算 Gate 和 Up 投影"] --> I2["对齐 FP32 截断与 BF16 回写边界"] --> I3["对齐共享专家的缩放和合并顺序"]
+        I1["专家投影生成 Gate 和 Up&nbsp;&nbsp;"] --> I2["原生 A5 激活入口做截断与 SwiGLU&nbsp;&nbsp;"] --> I3["按推理分支应用路由缩放和共享贡献&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>先缩放、先舍入或先相加的次序不同<br/>会改变 FFN 的输出位值"]:::check
+    B["<b>激活位差来源</b>&nbsp;&nbsp;<br/>核对截断与乘法的 dtype 和舍入点&nbsp;&nbsp;<br/>再核对路由缩放与共享输出的合并位置&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -801,17 +878,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 4.3 专家分派和槽位加权合并的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。各 rank 局部加权后再归并。会改变加法顺序和中间舍入
+    accTitle: 1127 基线 · 4.3 专家分派和槽位加权合并
+    accDescr: 左侧为基线训练，右侧为基线推理。累加分叉点。本地加权后浮点归并与回收后统一加权。会改变浮点加法次序。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["AllToAll 按专家分派 token"] --> T2["本地专家计算，再 AllToAll 回传"] --> T3["恢复原槽位<br/>按固定顺序 FP32 加权合并"]
+        T1["AllToAll 向所属专家分派 token&nbsp;&nbsp;"] --> T2["本地专家计算&nbsp;&nbsp;<br/>再 AllToAll 回传&nbsp;&nbsp;"] --> T3["来源 rank 恢复槽位并加权&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["AllGather 分派<br/>每槽保留未加权 BF16 输出"] --> I2["整数 ReduceScatter 后还原槽位<br/>Top32 可并行运行共享专家"] --> I3["按原槽位做 FP32 加权合并"]
+        I1["按原生通信策略选分派路径&nbsp;&nbsp;"] --> I2["本地专家计算并按路径组合&nbsp;&nbsp;<br/>AllGather 路径可先做本地加权&nbsp;&nbsp;"] --> I3["按通信路径归并跨 rank 的结果&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>各 rank 局部加权后再归并<br/>会改变加法顺序和中间舍入"]:::check
+    B["<b>累加分叉点</b>&nbsp;&nbsp;<br/>本地加权后浮点归并与回收后统一加权&nbsp;&nbsp;<br/>会改变浮点加法次序&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -857,17 +934,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 4.4 训练端的空专家分片的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。训练执行路径。1127 训练可能因本地接收为空。让本可走融合路径的非空回传也回退
+    accTitle: 1127 基线 · 4.4 训练端的空专家分片
+    accDescr: 左侧为基线训练，右侧为基线推理。训练执行分叉点。本地接收为空时，回传仍可能非空。基线会让该回传同时回退到 eager。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["分别检查专家分派和结果回传的大小"] --> T2["本 rank 即使没收件，也可能有非空回传"] --> T3["非空回传仍走适用的融合路径"]
+        T1["查看本 rank 收到的专家 token 数&nbsp;&nbsp;"] --> T2["若为零，统一关闭 fused 路径&nbsp;&nbsp;"] --> T3["回传阶段也沿用同一个开关&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["计算本 rank 拥有的专家槽位"] --> I2["屏蔽未拥有的槽位"] --> I3["按固定原槽位加权合并"]
+        I1["按原生通信策略分派&nbsp;&nbsp;"] --> I2["各 rank 计算本地专家输出&nbsp;&nbsp;"] --> I3["由原生通信路径合并结果&nbsp;&nbsp;"]
     end
-    B["<b>训练执行路径</b><br/>1127 训练可能因本地接收为空<br/>让本可走融合路径的非空回传也回退"]:::check
+    B["<b>训练执行分叉点</b>&nbsp;&nbsp;<br/>本地接收为空时，回传仍可能非空&nbsp;&nbsp;<br/>基线会让该回传同时回退到 eager&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -896,22 +973,40 @@ EP rank 同时有两个角色。它会接收其他 rank 送来的 token 供本�
 这一节针对启用了 Engram 的全专家检查点，比较的是查表表示进入主干之前的门控前向。
 
 <details>
-<summary>本章总览图 · 全专家检查点的 Engram 门控</summary>
+<summary>1127 基线总览 · 启用 Engram 时的门控</summary>
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    wrappingWidth: 282
+    rankSpacing: 23
+  themeVariables:
+    fontFamily: "system-ui, sans-serif"
+    fontSize: 16px
+    clusterBkg: "transparent"
+    clusterBorder: "#8996a3"
+---
 flowchart TB
-    accTitle: Engram 查表结果通过门控注入残差
-    accDescr: N-gram 查表后投影为 key 和 value，key 与当前 hidden 共同产生门值。
-    I["有效文本 token 和 n-gram 历史"] --> H["哈希并查表"]
-    H --> K["key 投影"]
-    H --> V["value 投影"]
-    X["当前 hidden"] --> P["hidden × 通道权重 × key<br/>FP32 逐通道乘积"]
-    K --> P
-    P --> D["显式 ATen 末轴 sum<br/>乘 RMS 缩放"]
-    D --> G["按幅度与符号计算 sigmoid<br/>屏蔽无效 token"]
-    G --> A["门值乘 value 并加回 hidden"]
-    V --> A
-    X --> A
+    accTitle: 1127 基线 · 启用 Engram 时的门控
+    accDescr: 左侧为基线训练，右侧为基线推理。基线分叉点。归约路径和符号判断可能影响门控。
+    subgraph TRAIN["训练侧"]
+        direction TB
+        T1["按 N-gram 查表并投影 key / value&nbsp;&nbsp;"] --> T2["乘积和 RMS 缩放得到 dot&nbsp;&nbsp;"] --> T3["用 dot 小于 0 选择符号并计算门值&nbsp;&nbsp;"]
+    end
+    subgraph INFER["推理侧"]
+        direction TB
+        I1["对应层查表并投影 key / value&nbsp;&nbsp;"] --> I2["Tensor.sum 完成末轴归约&nbsp;&nbsp;"] --> I3["用 signbit 选择符号并计算门值&nbsp;&nbsp;"]
+    end
+    B["<b>基线分叉点</b>&nbsp;&nbsp;<br/>归约路径和符号判断可能影响门控&nbsp;&nbsp;"]:::check
+    TRAIN -.-> B
+    INFER -.-> B
+    class T1,T2,T3 trainStep
+    class I1,I2,I3 inferStep
+    classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
+    classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
+    classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
 ```
 
 </details>
@@ -932,17 +1027,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 5.1 第 1、14 层门控的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。推理的 Tensor.sum 可能由 BI 接管。signbit 与训练的小于零判断也有语义差异
+    accTitle: 1127 基线 · 5.1 第 1、14 层门控
+    accDescr: 左侧为基线训练，右侧为基线推理。门控分叉点。推理的 Tensor.sum 可被 BI 接管。signbit 与小于零的判断语义有差别。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["有效文本按 N-gram 查表，投影 key/value"] --> T2["hidden 与 key 做 FP32 逐通道乘积和末轴求和"] --> T3["RMS 缩放、按小于零取符号<br/>经 sigmoid 加权 value，再加回 hidden"]
+        T1["N-gram 查表并投影 key / value&nbsp;&nbsp;"] --> T2["FP32 逐通道乘积、末轴求和与 RMS 缩放&nbsp;&nbsp;"] --> T3["用 dot 小于 0 决定幅度符号&nbsp;&nbsp;<br/>sigmoid 门控后加回残差&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["全专家检查点在对应层查表并投影"] --> I2["FP32 逐通道相乘，用显式 ATen 求和"] --> I3["按训练式符号判断<br/>用门值加权 value，再加回 hidden"]
+        I1["启用 Engram 的层查表并投影&nbsp;&nbsp;"] --> I2["FP32 逐通道乘积与 Tensor.sum&nbsp;&nbsp;<br/>按原生路径缩放&nbsp;&nbsp;"] --> I3["用 signbit 决定幅度符号&nbsp;&nbsp;<br/>sigmoid 门控后加回残差&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>推理的 Tensor.sum 可能由 BI 接管<br/>signbit 与训练的小于零判断也有语义差异"]:::check
+    B["<b>门控分叉点</b>&nbsp;&nbsp;<br/>推理的 Tensor.sum 可被 BI 接管&nbsp;&nbsp;<br/>signbit 与小于零的判断语义有差别&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -971,22 +1066,40 @@ Engram 计算 `vllm_ascend/models/deepseek_v41/engram/common.py` · [全量模�
 同一个已选 token 在两端能否得到同一个分数，取决于有效词表、实际生成历史、logprob 实现和标签位置。实际 loss 入口是最终验收的取数点。
 
 <details>
-<summary>本章总览图 · 已选 token 的两次独立评分</summary>
+<summary>1127 基线总览 · 原生采样与评分</summary>
 
 ```mermaid
-sequenceDiagram
-    accTitle: rollout 与 Actor 各自计算 FP32 logprob
-    accDescr: rollout 保留原始分数，Actor 使用其自身 logits 重放同一 token，真实 loss 入口逐位核对。
-    participant R as rollout
-    participant A as Actor
-    participant L as 实际 loss 入口
-    R->>R: 屏蔽输出占位词并采样，保留原始分数
-    R->>A: 策略版本、已生成 token 和有效回答位置
-    R-->>L: rollout 的 FP32 已选分数
-    A->>A: 自身前向，应用相同输出词表约定
-    A->>A: vLLM V2 评分，CP 各段汇集标量
-    A->>L: 自身可微前向得到的 FP32 分数
-    L->>L: 按回答 mask 逐位置比较原始位型
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    wrappingWidth: 282
+    rankSpacing: 23
+  themeVariables:
+    fontFamily: "system-ui, sans-serif"
+    fontSize: 16px
+    clusterBkg: "transparent"
+    clusterBorder: "#8996a3"
+---
+flowchart TB
+    accTitle: 1127 基线 · 原生采样与评分
+    accDescr: 左侧为基线训练，右侧为基线推理。基线分叉点。采样、词表归一化和评分后端分别核对。
+    subgraph TRAIN["训练侧"]
+        direction TB
+        T1["用实际回答构造下一词标签&nbsp;&nbsp;"] --> T2["用 Actor LM Head 生成 logits&nbsp;&nbsp;"] --> T3["原生训练评分后计算 loss&nbsp;&nbsp;"]
+    end
+    subgraph INFER["推理侧"]
+        direction TB
+        I1["用推理 LM Head 生成 logits&nbsp;&nbsp;"] --> I2["采样器选中回答 token&nbsp;&nbsp;"] --> I3["V2 记录已选 token 的分数&nbsp;&nbsp;"]
+    end
+    B["<b>基线分叉点</b>&nbsp;&nbsp;<br/>采样、词表归一化和评分后端分别核对&nbsp;&nbsp;"]:::check
+    TRAIN -.-> B
+    INFER -.-> B
+    class T1,T2,T3 trainStep
+    class I1,I2,I3 inferStep
+    classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
+    classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
+    classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
 ```
 
 </details>
@@ -1007,17 +1120,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 6.1 有效输出词表的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。两侧若屏蔽不同词表项。同一 token 的归一化分母也会变
+    accTitle: 1127 基线 · 6.1 有效输出词表
+    accDescr: 左侧为基线训练，右侧为基线推理。词表检查。原生推理 LM Head 未显式屏蔽图像占位 ID。应检查两侧归一化分母中的词表项。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["LM Head 得到词表 logits"] --> T2["屏蔽图像占位 token 129264"] --> T3["用有效词表算目标 logprob 和熵"]
+        T1["Actor LM Head 生成词表 logits&nbsp;&nbsp;"] --> T2["送入原生训练评分路径&nbsp;&nbsp;"] --> T3["计算回答 token 的 logprob 与熵&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["LM Head 得到词表 logits"] --> I2["在 compute_logits 屏蔽同一 token"] --> I3["按有效词表归一化并记录 logprob"]
+        I1["推理 LM Head 生成词表 logits&nbsp;&nbsp;"] --> I2["compute_logits 直接返回 logits&nbsp;&nbsp;"] --> I3["采样器使用其有效词表归一化&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>两侧若屏蔽不同词表项<br/>同一 token 的归一化分母也会变"]:::check
+    B["<b>词表检查</b>&nbsp;&nbsp;<br/>原生推理 LM Head 未显式屏蔽图像占位 ID&nbsp;&nbsp;<br/>应检查两侧归一化分母中的词表项&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -1057,17 +1170,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 6.2 采样轨迹与固定历史重放的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。对齐检查。首个采样分叉即改变后续前缀。核对策略版本与完整 token 历史
+    accTitle: 1127 基线 · 6.2 采样轨迹与固定历史重放
+    accDescr: 左侧为基线训练，右侧为基线推理。轨迹分叉点。基线自然生成用默认随机采样接口。首次采样分叉后，后续历史随之不同。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["读取 prompt、实际回答和策略版本"] --> T2["按真实的 token 序列重放前缀"] --> T3["对同一个已选 token 评分"]
+        T1["接收 rollout 实际返回的回答 ID&nbsp;&nbsp;"] --> T2["用实际回答重建训练序列&nbsp;&nbsp;"] --> T3["按回答位置计算分数&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["逻辑请求绑定随机种子"] --> I2["逐步采样，记录实际选中的 token"] --> I3["用已选 token 推进下一步前缀"]
+        I1["按原生采样接口生成&nbsp;&nbsp;"] --> I2["把实际采到的 token 追加到历史&nbsp;&nbsp;"] --> I3["回传回答 ID 及可用的分数&nbsp;&nbsp;"]
     end
-    B["<b>对齐检查</b><br/>首个采样分叉即改变后续前缀<br/>核对策略版本与完整 token 历史"]:::check
+    B["<b>轨迹分叉点</b>&nbsp;&nbsp;<br/>基线自然生成用默认随机采样接口&nbsp;&nbsp;<br/>首次采样分叉后，后续历史随之不同&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -1105,17 +1218,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 6.3 Actor 的已选 token 评分与反向的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。1127 差异。两侧旧评分算法的归约顺序不同。同一 logits 与 ID 也可出现位差
+    accTitle: 1127 基线 · 6.3 Actor 的已选 token 评分与反向
+    accDescr: 左侧为基线训练，右侧为基线推理。评分位差来源。训练评分后端与 V2 评分实现独立。给定同一 logits，归约仍可能有位差。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["Actor 前向得到自身 logits 与目标 ID"] --> T2["调用同一 FP32 已选 token 评分函数"] --> T3["反向按 one_hot − softmax 传回梯度"]
+        T1["用 Actor 自身 logits 和下一词标签&nbsp;&nbsp;"] --> T2["原生 logprobs_from_logits 选适用后端&nbsp;&nbsp;"] --> T3["沿该训练评分路径反向&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["rollout 前向得到 logits"] --> I2["确定当前采中的 token ID"] --> I3["用同一 FP32 评分函数记录 logprob"]
+        I1["用推理自身 logits 和实际采样 ID&nbsp;&nbsp;"] --> I2["vLLM V2 计算已选 token 的 logprob&nbsp;&nbsp;"] --> I3["随实际回答回传分数&nbsp;&nbsp;"]
     end
-    B["<b>1127 差异</b><br/>两侧旧评分算法的归约顺序不同<br/>同一 logits 与 ID 也可出现位差"]:::check
+    B["<b>评分位差来源</b>&nbsp;&nbsp;<br/>训练评分后端与 V2 评分实现独立&nbsp;&nbsp;<br/>给定同一 logits，归约仍可能有位差&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -1155,21 +1268,21 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 6.4 CP 本地评分的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。性能与对齐检查。通信由整块 logits 改为标量。标签须在 CP 切分前移位
+    accTitle: 1127 基线 · 6.4 CP 本地评分
+    accDescr: 左侧为基线训练，右侧为基线推理。通信和位置检查。基线汇集的是隐藏状态。与 rollout 比较时按回答位置配对。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["按全局序列生成 next-token 标签"] --> T2["按 CP 分段，在本地算标量 logprob"] --> T3["可微汇集标量并恢复全局顺序"]
+        T1["CP rank 计算本段隐藏状态&nbsp;&nbsp;"] --> T2["1127 RL 配方先汇集各段隐藏状态&nbsp;&nbsp;"] --> T3["在完整序列跑 LM Head&nbsp;&nbsp;<br/>再按下一词标签评分&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["每次生成时记录 token ID 与分数"] --> I2["按请求位置串成回答序列"] --> I3["提供同一全局位置的 rollout 分数"]
+        I1["生成时按请求中的当前位置评分&nbsp;&nbsp;"] --> I2["按回答顺序回传已选 token 分数&nbsp;&nbsp;"]
     end
-    B["<b>性能与对齐检查</b><br/>通信由整块 logits 改为标量<br/>标签须在 CP 切分前移位"]:::check
+    B["<b>通信和位置检查</b>&nbsp;&nbsp;<br/>基线汇集的是隐藏状态&nbsp;&nbsp;<br/>与 rollout 比较时按回答位置配对&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
-    class I1,I2,I3 inferStep
+    class I1,I2 inferStep
     classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
     classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
     classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
@@ -1179,13 +1292,13 @@ CP4 前向结束时，每个 rank 已经持有本段 logits。每个位置的已
 
 #### 性能较差原因
 
-先 AllGather 完整 logits，每个 token 都要搬运整张词表。最终给训练 loss 使用的已选分数每个位置只有一个，通信体积与显存占用都可以降下来。
+1127 的 RL 配方在 LM Head 前 AllGather 各段隐藏状态，再按完整序列生成词表 logits。最终给 loss 使用的是每个位置的一个已选分数，本地评分可减少跨 rank 搬运和全序列 logits 的显存占用。
 
 **修改思路**　先在全局序列上确定下一词标签，再按 CP 分段，让各 rank 本地完成与 6.3 相同的评分。
 
 **推理侧修改点**　rollout 提供真实生成位置的分数。训练侧把分段结果按顺序拼成全序列后，就能按回答掩码直接对照。
 
-**训练侧修改点**　全局标签先移一位再切段。例如全局位置 127 的 logits 要给位置 128 的 token 评分，即使两者位于不同的 rank。各 rank 计算本地分数，用 `all_gather_tensor_autograd` 汇集标量结果，并保留反向。通信从每段「token 数 × 词表大小」的 logits 变为每段「token 数」的已选分数。
+**训练侧修改点**　全局标签先移一位再切段。例如全局位置 127 的 logits 要给位置 128 的 token 评分，即使两者位于不同的 rank。各 rank 计算本地分数，用 `all_gather_tensor_autograd` 汇集标量结果，并保留反向。相对 1127 配方，评分相关的通信从每段「token 数 × 隐藏维度」的隐藏状态变为每段「token 数」的已选分数。
 
 CP 本地评分 `verl/utils/dsv41_logprob.py`
 
@@ -1205,21 +1318,21 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 6.5 真实 loss 入口的零位差验收的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。验收检查。如果拿回填的 old_log_probs 比较。可能把 rollout 分数与其自身比较
+    accTitle: 1127 基线 · 6.5 原生 loss 路径与评分字段
+    accDescr: 左侧为基线训练，右侧为基线推理。验收易混点。bypass 可用 rollout 分数填入旧策略字段。当前 Actor 分数来自独立前向。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["从真实训练 loss 路径取 Actor 前向 logits"] --> T2["对 rollout 的已选 token 算可微 FP32 logprob"] --> T3["按有效回答掩码与独立 rollout 分数比较"]
+        T1["实际训练前向得到当前 Actor 分数&nbsp;&nbsp;"] --> T2["PPO 使用当前分数和旧策略分数&nbsp;&nbsp;<br/>用回答掩码计算 loss&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["生成实际回答"] --> I2["独立保存每个已选 token 的分数"] --> I3["交付 token、策略版本和有效位置"]
+        I1["生成实际回答并得到 rollout 分数&nbsp;&nbsp;"] --> I2["按配置把这些分数交给训练框架&nbsp;&nbsp;"]
     end
-    B["<b>验收检查</b><br/>如果拿回填的 old_log_probs 比较<br/>可能把 rollout 分数与其自身比较"]:::check
+    B["<b>验收易混点</b>&nbsp;&nbsp;<br/>bypass 可用 rollout 分数填入旧策略字段&nbsp;&nbsp;<br/>当前 Actor 分数来自独立前向&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
-    class T1,T2,T3 trainStep
-    class I1,I2,I3 inferStep
+    class T1,T2 trainStep
+    class I1,I2 inferStep
     classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
     classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
     classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
@@ -1244,25 +1357,40 @@ flowchart TB
 每个 RL 步都经历 rollout、Actor 更新和权重交接。设备确定性和权重版本影响相同输入能否在两端复现结果。显存和主存策略则影响各阶段需要多长时间。
 
 <details>
-<summary>本章总览图 · 共卡 RL 的休眠、更新、权重同步与唤醒</summary>
+<summary>1127 基线总览 · 共卡休眠、更新和权重同步</summary>
 
 ```mermaid
-sequenceDiagram
-    accTitle: 共卡 RL 的单步运行时
-    accDescr: rollout 休眠后 Actor 更新，清理训练设备内存后恢复推理权重、同步版本并恢复 KV cache。
-    participant R as rollout worker
-    participant D as RL 调度与同步
-    participant A as Actor ranks
-    R-->>D: 当前策略的回答、分数和位置
-    D->>R: 休眠，交还设备分配
-    D->>A: 带梯度前向和优化器更新
-    A-->>D: 新策略版本和分片归属
-    D->>A: 清理训练设备内存，各 rank 到齐
-    D->>R: 恢复 weights 分配
-    D->>A: 等待唤醒完成，导出各 rank 权重
-    D->>R: 同步实际权重，核对敏感参数
-    D->>R: 恢复 KV cache
-    D->>R: 用新策略执行下一轮 rollout
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    wrappingWidth: 282
+    rankSpacing: 23
+  themeVariables:
+    fontFamily: "system-ui, sans-serif"
+    fontSize: 16px
+    clusterBkg: "transparent"
+    clusterBorder: "#8996a3"
+---
+flowchart TB
+    accTitle: 1127 基线 · 共卡休眠、更新和权重同步
+    accDescr: 左侧为基线训练，右侧为基线推理。基线阶段边界。分别记录休眠备份、训练更新与权重恢复。
+    subgraph TRAIN["训练侧"]
+        direction TB
+        T1["在共置设备接续 Actor 更新&nbsp;&nbsp;"] --> T2["清理训练侧设备缓存&nbsp;&nbsp;"] --> T3["导出下一版参数并交给 rollout&nbsp;&nbsp;"]
+    end
+    subgraph INFER["推理侧"]
+        direction TB
+        I1["生成结束后休眠并释放分配&nbsp;&nbsp;"] --> I2["恢复权重区并装载新参数&nbsp;&nbsp;"] --> I3["恢复 KV 区后继续 rollout&nbsp;&nbsp;"]
+    end
+    B["<b>基线阶段边界</b>&nbsp;&nbsp;<br/>分别记录休眠备份、训练更新与权重恢复&nbsp;&nbsp;"]:::check
+    TRAIN -.-> B
+    INFER -.-> B
+    class T1,T2,T3 trainStep
+    class I1,I2,I3 inferStep
+    classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
+    classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
+    classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
 ```
 
 </details>
@@ -1283,21 +1411,21 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 7.1 通用 BI 注册与确定性等级的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。对齐检查。等级被改写或形状触发不同算子路径。同一输入可能发生舍入变化
+    accTitle: 1127 基线 · 7.1 通用 BI 注册与确定性等级
+    accDescr: 左侧为基线训练，右侧为基线推理。执行配置检查。核对两边的算子入口和设备确定性设置。批分组、形状或图模式可影响路径。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["设置并读取 NPU 确定性等级 3"] --> T2["加载模型注册的 BI 算子"] --> T3["按实际 shape 走前向和评分"]
+        T1["按原生 Actor 配方装载模型&nbsp;&nbsp;"] --> T2["训练算子按当前配置和 shape 执行&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["已有 BI 推理入口"] --> I2["由 Level3NPUWorker 维护确定性等级"] --> I3["在实际形状及图捕获中执行 BI 算子"]
+        I1["按基线 worker 配方启动&nbsp;&nbsp;"] --> I2["原生 BI 注册按配置生效&nbsp;&nbsp;<br/>参考 A5 运行的确定性等级为 0&nbsp;&nbsp;"]
     end
-    B["<b>对齐检查</b><br/>等级被改写或形状触发不同算子路径<br/>同一输入可能发生舍入变化"]:::check
+    B["<b>执行配置检查</b>&nbsp;&nbsp;<br/>核对两边的算子入口和设备确定性设置&nbsp;&nbsp;<br/>批分组、形状或图模式可影响路径&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
-    class T1,T2,T3 trainStep
-    class I1,I2,I3 inferStep
+    class T1,T2 trainStep
+    class I1,I2 inferStep
     classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
     classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
     classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
@@ -1336,17 +1464,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 7.2 全量专家按归属加载的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。资源与归属检查。核对加载峰值、专家 ID 和本地切片。归属错位会让推理使用错误的专家权重
+    accTitle: 1127 基线 · 7.2 全量专家按归属加载
+    accDescr: 左侧为基线训练，右侧为基线推理。加载边界。训练与推理各自解析专家位置。核对专家归属及初始化主存峰值。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["用 meta 参数确定分片形状"] --> T2["按 EP 归属加载本地专家切片"] --> T3["导出当前 rank 持有的权重"]
+        T1["在 meta 设备构建待分片模型&nbsp;&nbsp;"] --> T2["A5 基线配方各 rank 直读本地切片&nbsp;&nbsp;<br/>代码也支持从 rank 0 广播&nbsp;&nbsp;"] --> T3["物化本 rank 持有的专家权重&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["按 EP worker 确定专家归属"] --> I2["加载本 worker 使用的专家切片"] --> I3["为对应专家执行 rollout"]
+        I1["从检查点加载推理模型&nbsp;&nbsp;"] --> I2["按 EP 映射保留本地专家权重&nbsp;&nbsp;"] --> I3["由对应的 worker 执行专家计算&nbsp;&nbsp;"]
     end
-    B["<b>资源与归属检查</b><br/>核对加载峰值、专家 ID 和本地切片<br/>归属错位会让推理使用错误的专家权重"]:::check
+    B["<b>加载边界</b>&nbsp;&nbsp;<br/>训练与推理各自解析专家位置&nbsp;&nbsp;<br/>核对专家归属及初始化主存峰值&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -1386,17 +1514,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 7.3 策略更新与敏感权重同步的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。对齐检查。版本、专家归属或传输类型有差异。同一 token 的训练与推理分数会漂移
+    accTitle: 1127 基线 · 7.3 策略更新与敏感权重同步
+    accDescr: 左侧为基线训练，右侧为基线推理。同步检查。比较发送与接收的专家 ID、参数 dtype。以及实际生效的策略版本。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["优化器产生下一版本策略"] --> T2["按专家归属导出权重<br/>保留敏感权重的 FP32"] --> T3["同步到对应的 rollout worker"]
+        T1["Actor 更新后调用权重导出&nbsp;&nbsp;"] --> T2["基线配方按全局专家 ID 导出本地专家&nbsp;&nbsp;"] --> T3["将参数交给 rollout 权重更新&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["按版本和 EP 归属接收分片"] --> I2["加载正确专家和敏感权重"] --> I3["下一轮 rollout 使用更新后的策略"]
+        I1["唤醒推理权重区&nbsp;&nbsp;"] --> I2["收取参数并加载到本地分片&nbsp;&nbsp;"] --> I3["下一轮用加载后的权重生成&nbsp;&nbsp;"]
     end
-    B["<b>对齐检查</b><br/>版本、专家归属或传输类型有差异<br/>同一 token 的训练与推理分数会漂移"]:::check
+    B["<b>同步检查</b>&nbsp;&nbsp;<br/>比较发送与接收的专家 ID、参数 dtype&nbsp;&nbsp;<br/>以及实际生效的策略版本&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -1436,20 +1564,20 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 7.4 推理休眠与显存复用的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。性能检查。单独测备份和恢复、同步等待与解码。按实际字节数检查设备拷贝
+    accTitle: 1127 基线 · 7.4 推理休眠与显存复用
+    accDescr: 左侧为基线训练，右侧为基线推理。阶段边界。休眠、数据搬运与权重恢复有各自耗时。应与逐 token 解码分别计时。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["等待 rollout 休眠交还设备分配"] --> T2["执行 Actor 更新"] --> T3["返还显存并发布下一版权重"]
+        T1["rollout 释放设备内存后执行 Actor 更新&nbsp;&nbsp;"] --> T2["清理训练缓存，准备同步权重&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["生成后备份所需数据并进入休眠"] --> I2["唤醒权重区、接收新权重"] --> I3["再唤醒 KV 区，开始下一轮生成"]
+        I1["生成结束后进入 CaMem 休眠&nbsp;&nbsp;"] --> I2["按配置备份和释放设备内存&nbsp;&nbsp;"] --> I3["唤醒权重区、接收更新，再恢复 KV&nbsp;&nbsp;"]
     end
-    B["<b>性能检查</b><br/>单独测备份和恢复、同步等待与解码<br/>按实际字节数检查设备拷贝"]:::check
+    B["<b>阶段边界</b>&nbsp;&nbsp;<br/>休眠、数据搬运与权重恢复有各自耗时&nbsp;&nbsp;<br/>应与逐 token 解码分别计时&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
-    class T1,T2,T3 trainStep
+    class T1,T2 trainStep
     class I1,I2,I3 inferStep
     classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
     classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
@@ -1486,17 +1614,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 7.5 Actor 主机内存策略的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。性能检查。按进程核对实际生效的主存开关。分别测搬运、休眠和训练耗时
+    accTitle: 1127 基线 · 7.5 Actor 主机内存策略
+    accDescr: 左侧为基线训练，右侧为基线推理。主存行为检查。Actor 卸载和 rollout 备份属于不同阶段。分别观察主存占用与搬运耗时。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["按配置设置 Actor 进程透明大页"] --> T2["按分片大小选择梯度卸载的锁页方式"] --> T3["观察更新耗时与主存行为"]
+        T1["Actor 按配方卸载参数与优化器状态&nbsp;&nbsp;"] --> T2["使用原生 FSDP 的主存和锁页配置&nbsp;&nbsp;"] --> T3["进入更新阶段取回所需数据&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["按分配器配置选普通或锁页主存"] --> I2["在休眠和唤醒时备份与恢复数据"] --> I3["单独记录生成和休眠时间"]
+        I1["CaMem 按旧环境开关选择备份内存&nbsp;&nbsp;"] --> I2["在休眠和唤醒时搬运备份&nbsp;&nbsp;"] --> I3["用恢复后的设备分配继续生成&nbsp;&nbsp;"]
     end
-    B["<b>性能检查</b><br/>按进程核对实际生效的主存开关<br/>分别测搬运、休眠和训练耗时"]:::check
+    B["<b>主存行为检查</b>&nbsp;&nbsp;<br/>Actor 卸载和 rollout 备份属于不同阶段&nbsp;&nbsp;<br/>分别观察主存占用与搬运耗时&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -1536,17 +1664,17 @@ config:
     clusterBorder: "#8996a3"
 ---
 flowchart TB
-    accTitle: 7.6 激活重算的配置边界的训推流程
-    accDescr: 左侧训练流程，右侧推理流程。性能检查。1127 和最新版 Top32 均启用训练重算。按相同配方比较 Actor 耗时与显存
+    accTitle: 1127 基线 · 7.6 激活重算的配置边界
+    accDescr: 左侧为基线训练，右侧为基线推理。执行范围。训练重算影响更新用时和峰值显存。推理耗时受 KV 缓存读写影响。
     subgraph TRAIN["训练侧"]
         direction TB
-        T1["Top32 前向按配方启用重算"] --> T2["为重算保留所需的共享 Attention 状态"] --> T3["反向重算各层 Attention 和 FFN"]
+        T1["1127 Top32 前向按配方启用重算&nbsp;&nbsp;"] --> T2["按计划在反向重算 FFN 和 Attention&nbsp;&nbsp;"] --> T3["用重算结果完成反向与更新&nbsp;&nbsp;"]
     end
     subgraph INFER["推理侧"]
         direction TB
-        I1["rollout 前向逐步生成"] --> I2["把可复用的历史 KV 存入缓存"] --> I3["下一次 decode 直接读取历史 KV"]
+        I1["rollout 前向逐 token 生成&nbsp;&nbsp;"] --> I2["把历史 KV 存入分页缓存&nbsp;&nbsp;"] --> I3["随后的 decode 读取已缓存历史&nbsp;&nbsp;"]
     end
-    B["<b>性能检查</b><br/>1127 和最新版 Top32 均启用训练重算<br/>按相同配方比较 Actor 耗时与显存"]:::check
+    B["<b>执行范围</b>&nbsp;&nbsp;<br/>训练重算影响更新用时和峰值显存&nbsp;&nbsp;<br/>推理耗时受 KV 缓存读写影响&nbsp;&nbsp;"]:::check
     TRAIN -.-> B
     INFER -.-> B
     class T1,T2,T3 trainStep
@@ -1564,21 +1692,35 @@ flowchart TB
 
 从 loss 入口看到位差时，可以沿数据流找出**第一个不同的中间值**。下面的顺序适合固定同一条图文历史做逐项核对。
 
-**零位差复核和性能归因的检查路径**
+**1127 基线的数值复核与计时**
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    wrappingWidth: 282
+    rankSpacing: 23
+  themeVariables:
+    fontFamily: "system-ui, sans-serif"
+    fontSize: 16px
+    clusterBkg: "transparent"
+    clusterBorder: "#8996a3"
+---
 flowchart TB
-    accTitle: 首个数值差异与性能归因的验证路径
-    accDescr: 固定版本与负载后，分别检查首个不同张量和各阶段计时。
-    C["固定代码、策略版本、输入与真实长度"] --> D{"当前核验目标"}
-    D -->|"首个位差"| I["先对输入 ID、回答与 mask"]
-    I --> A["依次核对 RoPE、KV 写槽、选行及注意力"]
-    A --> X["核对 mHC 有效行与 MoE 槽位"]
-    X --> L["在实际 loss 入口检查 FP32 位型<br/>并复验更新后的下一轮"]
-    D -->|"性能归因"| P["用 1127 跑原生基线及各单模块"]
-    P --> O["以 1201_1 为参照计时独立优化"]
-    O --> T["同卡对照 Rollout、Actor、同步和整步"]
-    T --> S["对保留的组合做独立严格回归"]
+    accTitle: 1127 基线 · 原生路径复核与计时
+    accDescr: 同一套 1127 基线下，数值检查固定输入和回答历史，性能检查按原生整步阶段计时。
+    A["锁定 1127 代码、配方与初始权重&nbsp;&nbsp;"]
+    A --> D{"基线检查项"}
+    D -->|数值| I["固定图文输入和回答历史&nbsp;&nbsp;"]:::trainStep
+    I --> K["按位置检查旋转、KV 与选行&nbsp;&nbsp;"]:::trainStep
+    K --> M["核对专家结果和两侧原生评分&nbsp;&nbsp;"]:::trainStep
+    D -->|性能| P["固定设备、批量和输入输出长度&nbsp;&nbsp;"]:::inferStep
+    P --> R["记录 rollout、Actor 和权重同步&nbsp;&nbsp;"]:::inferStep
+    R --> T["单列首步，汇总暖步整步耗时&nbsp;&nbsp;"]:::inferStep
+    classDef trainStep fill:#eaf2ff,stroke:#5390cc,color:#142843
+    classDef inferStep fill:#e8f5ef,stroke:#529174,color:#163a2a
+    classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
 ```
 
 1. **输入与版本。** 核对原图、展开 ID、图像跨度、回答 token、回答 mask 和策略版本。输入及权重都对应到同一条样本后，再进入逐层比较。
