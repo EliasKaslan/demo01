@@ -2,35 +2,75 @@
 
 ## 概览
 
-本文解释 **DeepSeek V4.1 Flash 是怎样做到训推零位差的**。对照范围是旧原生基线到 **2026 年 11 月 27 日全专家验收版**。后续以 1127 新基线为起点的 RoPE 和取键优化，在 Attention 章附有独立记录。
+本文对照 **1127 原生 A5 基线 → 最新优化分支 `codex/dsv41-1201_1-optimized`**。`1201_1` 是已通过全专家验收的完整对齐版。最新分支在其上增加了 Top32 共享专家多流，以及 mHC 前处理按活跃行启动和单块输出去拼接。文中的算子分派以对应配方实际启用的开关为准。
 
-1. **先对齐输入。** rollout 和 Actor 使用同一张原图、同一组展开后的图文 token，以及实际生成的回答。
-2. **再对齐模型前向。** 核对每个 token 写进了哪一行 KV、看到了哪些历史、命中了哪些专家，以及这些输出如何舍入和合并。
-3. **最后对齐评分和更新。** Actor 用自己的 logits 给 rollout 选中的 token 评分。每次更新后，下一轮用同步后的策略重新验证。
+- **全专家验证使用 `1201_1`。** 40 层、每层 384 个路由专家、每 token 选择 6 个专家。64 张 Ascend 950DT，训练 TP1 / FSDP64 / EP64 / CP4，推理 TP1 / DP64 / EP64。固定 1,024 输入和 2,048 输出，四步真实 RL 的 786,432 个有效 FP32 logprob 位置零位差，并核验了实际参数更新和权重同步。
+- **最新优化版在 Top32 完成验证。** 同样固定 1,024 输入和 2,048 输出，四卡四步真实 RL 的 131,072 个有效 FP32 logprob 位置零位差，64 条轨迹和原始分数均与 `1201_1` 逐位相同。性能另用 1,024 输入和 512 输出计时。 [Top32 性能和回归记录](DeepSeek%20V4.1%20Flash%20Top32%20八模块性能对照.md)
 
-全专家验收使用 40 层、每层 384 个路由专家、每个 token 选 6 个专家的检查点。8 机 64 张 Ascend 950DT 上，训练为 TP1 / FSDP64 / EP64 / CP4，推理为 TP1 / DP64 / EP64。CountBenchQA 自然 EOS 在线 GRPO 完成 **85 个更新步**，5,440 条回答中的 **122,341 个有效 FP32 logprob 全部逐位相同**。比较的是同一策略版本、同一条回答上，两侧各自算出的分数。 [全专家验收和原生对照](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
+**BI** 是批次不变性，同一个请求换批或换顺序时仍得到一致的结果。**PD** 是 prefill 与 decode 的一致性，要求同一段历史整段输入和逐 token 输入时，对应位置的结果一致。**CP** 沿序列切分上下文，**EP** 把专家分到不同设备，**DP** 让多个推理副本处理不同请求。
 
-文中的 **BI** 是批次不变性，同一个请求换批或换顺序时结果仍一致。**PD** 是 prefill 与 decode 的一致性，同一段历史整段输入或逐 token 输入时，对应位置的结果仍一致。**CP** 沿序列切分上下文，**EP** 把专家分到不同设备，**DP** 让多个推理副本处理不同请求。
+**从图文输入到下一策略版本**
 
-以下提交用于代码对照。原生实机组和验收组共享部分加载、CP4 接入和测量代码，阅读运行结果时以实际配方的开关为准。
+```mermaid
+flowchart TB
+    accTitle: 训推对齐的三处检查
+    accDescr: 核对输入、前向及评分，完成更新后用下一策略版本再次生成。
+    A["输入相同<br/>原图、展开 ID、回答历史与策略版本"] --> B["前向对齐<br/>逐模块核对首个位差"]
+    B --> C["评分对齐<br/>在实际 loss 入口比较两份 FP32 分数"]
+    C --> D["Actor 更新并同步权重<br/>下一策略版本重新生成并验证"]
+```
 
-- FSDPTurbo 对照 [基线 `26542a1`](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/tree/26542a18060d72a7346571ed69da980938023578) 与 [验收版 `6bbc8de`](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/tree/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e)。
-- verl 对照 [基线 `8f89a4f6`](https://gitcode.com/EliasKaslan/dsv41-verl/tree/8f89a4f63415e3c744cb69652011f420bf488219) 与 [验收版 `48b8a2a2`](https://gitcode.com/EliasKaslan/dsv41-verl/tree/48b8a2a25d9deb41ac072d5282be01b8c9fedaea)。
-- vLLM Ascend 对照 [基线 `fd4be4dbc`](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/tree/fd4be4dbcf751fcff0dd99d18389caf40680e9e7) 与 [验收版 `a45fc71d`](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/tree/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3)。
+### 对照提交
 
-| 模块 | 子模块 | 修改原因 | 修改思路 |
+| 仓库 | 1127 原生 A5 基线 | 最新优化版 |
+| --- | --- | --- |
+| FSDPTurbo | `936583ced05ab3e00aa5790054546215d9c838af` | `0eee77ab28bb8bf088dede4fd25a3d25015c1a16` |
+| verl | `eea0aa6f5df3a1088c2cf85e1004325940041411` | `bd31f36ba5d3dbb3f4a08cc3dedd635fb13637dc` |
+| vLLM Ascend | `86d4567dfa373c8bb8781737cceec29f1d4d5d05` | `8d0439a67429e57a87177d63dca4b39dae10abb8` |
+| vLLM Core | `fd46ca5adaee11331a4c2f1b74483fef491f03cf` | `fd46ca5adaee11331a4c2f1b74483fef491f03cf` |
+
+### 各模块的对齐方向
+
+「训练对齐推理」表示训练端采用推理侧的算子、dtype 或数值语义。「推理对齐训练」表示反方向。「其它」标注共同约定、单侧修复、优化或验收工作。
+
+| 模块 | 子模块 | 对齐方向 | 改动 |
 | --- | --- | --- | --- |
-| 视觉与图文输入 | 图文前缀<br>视觉投影与注意力 | 位置或视觉特征有差异 | 统一图文序列<br>对齐视觉算子 |
-| Attention | RoPE<br>KV、索引器和 CP4 | 位置、历史值<br>或可见范围有差异 | 对齐旋转和选行<br>修复分页读写 |
-| mHC | 残差混合<br>小批行数 | 舍入差异<br>填充计算过多 | 复用训练算术<br>缩小物理行数 |
-| MoE | 路由与激活<br>跨卡合并与空分片 | 专家 ID、权重<br>或合并顺序有差异 | 对齐路由与激活<br>按原槽序加权 |
-| Engram | 第 1、14 层门控 | 点积归约有位差 | 显式使用训练归约 |
-| 输出、采样与评分 | 词表与轨迹<br>Actor 与 CP 评分 | 评分分母或输入不同<br>完整 logits 搬运开销大 | 同词表、同轨迹<br>本地算分后汇集 |
-| RL 运行时 | BI、权重交接<br>休眠、主存与重算 | 批次或策略版本有差异<br>资源影响更新耗时 | 核验有效配置与权重<br>按阶段衡量开销 |
+| 视觉与图文输入 | 图文前缀、图像跨度、回答起点 | 其它（两侧统一输入和重放约定） | 保留原图及实际生成 ID，按同一模板和位置语义重建序列。 |
+| 视觉与图文输入 | 视觉线性投影 | 推理对齐训练 | 对应 NPU 线性层使用训练侧的算子入口。 |
+| 视觉与图文输入 | 冻结视觉 Attention | 训练对齐推理 | 训练的冻结前向复用推理的 BI FIA。 |
+| Attention | RoPE、BF16 KV、稀疏索引 | 推理对齐训练 | 统一位置和舍入、历史值与选行规则。 |
+| Attention | 单行写槽、分页取键、候选宽度 | 其它（推理正确性修复及性能优化） | 修正物理槽地址，融合取键和 FP32 转换，限制候选列。 |
+| Attention | CP4 有效前缀和 BSND | 训练对齐推理的可见范围与融合算子契约 | 沿用 KV-AllGather，按实际长度选行，整理连续视图并保留反向。 |
+| mHC | 残差混合算术 | 推理对齐训练 | 推理调用训练式 delayed-premix 和后处理。训练侧补充 BI 分块。 |
+| mHC | 小批行数、单块输出 | 其它（推理性能优化） | 前处理按活跃行启动，前后处理跳过单块拼接。 |
+| MoE | 路由、激活、跨卡槽位合并 | 两侧对齐到同一数值约定 | 推理复用训练式加权，训练也调整稳定打分、gate 精度和缩放位置。 |
+| MoE | 空专家分片、DP 搬运、共享专家 | 其它（训练边界修复及推理性能优化） | 逐操作判空，复用或打包 DP 数据，在 Top32 配方打开共享专家多流。 |
+| Engram | 全专家第 1、14 层门控 | 推理对齐训练 | 显式采用训练侧的 FP32 末轴归约与符号规则。 |
+| 输出、采样与评分 | 有效词表、LM Head | 双向（推理对齐 Actor 的有效词表，Actor 对齐推理的 BF16 语言头） | 两侧排除输入专用图片占位词，Actor 明确语言头计算 dtype。 |
+| 输出、采样与评分 | 采样与重放 | 其它（两侧绑定同一轨迹） | 逐请求设置种子，Actor 按 rollout 实际抽到的回答重放。 |
+| 输出、采样与评分 | Actor 已选 token logprob | 训练对齐推理 | 复用 vLLM V2 评分，训练提供解析反向。 |
+| 输出、采样与评分 | CP 本地评分、实际 loss 验收 | 其它（训练通信优化及双侧核验） | 只汇集已选分数，在实际 loss 入口比较两份 FP32 位模式。 |
+| 跨模块与 RL 运行时 | BI、确定性等级 | 其它（两侧统一执行约束） | 沿用已有 BI，在验收 worker 设置并核对确定性等级 3。 |
+| 跨模块与 RL 运行时 | 专家加载、权重同步、休眠和主存 | 其它（分片、策略版本和资源交接） | 按归属加载和同步权重，保存敏感参数精度，按阶段管理显存与主存。 |
 
 ## 1. 视觉与图文输入
 
 图文请求有两条入口。rollout 负责生成，Actor 负责重放。两边先要构造相同的 token 序列，再让同一份视觉输入产生相同的前向结果。
+
+**两条图文入口与视觉算子的参考方向**
+
+```mermaid
+flowchart TB
+    accTitle: 同一图文请求分别进入 rollout 与 Actor
+    accDescr: 两端核对图文输入，视觉线性参考训练，冻结视觉注意力参考推理。
+    I["同一原图和文本"] --> R["rollout 展开图文输入并生成"]
+    I --> A["Actor 重建图文输入"]
+    R -->|"实际回答 token"| A
+    R --> C["核对展开 ID、图像跨度和回答起点"]
+    A --> C
+    L["视觉线性以训练算术为参考"] -.-> R
+    V["冻结视觉 Attention 以推理 BI FIA 为参考"] -.-> A
+```
 
 ### 1.1 图文前缀与回答起点
 
@@ -60,7 +100,7 @@
 
 **训练侧修改点**　训练视觉线性是数值参考。复核同时取投影前输入和投影后输出，避免把预处理位差算到线性算子上。
 
-[推理视觉实现](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/models/deepseek_v41/vision.py)
+推理视觉实现 `vllm_ascend/models/deepseek_v41/vision.py`
 
 ### 1.3 冻结视觉 Attention
 
@@ -76,11 +116,29 @@
 
 **训练侧修改点**　单图 Q/K/V 由 `[1, S, N, D]` 整理为 TND，并传入真实序列终点 `S`，再调用 `torch.ops.batch_invariant_ops.npu_fused_infer_attention_score_batch_invariant`。得到结果后恢复 batch 维。这里 TND 的三个维度分别是打包 token、头和头维。这条分支适用于无需梯度的冻结视觉前向。
 
-[训练视觉 Attention](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/ops/npu/vision_flash_attention.py)
+训练视觉 Attention `fsdp_turbo/ops/npu/vision_flash_attention.py`
 
 ## 2. Attention
 
 顺着一次 decode 看，先用位置旋转 Q/K，再把新的 KV 写到缓存。索引器用 index K 选历史位置，主 Attention 用这些位置读取主 KV。训练 CP4 还要让本段 Q 看到全局上正确的历史前缀。
+
+**一次 decode 中的两条历史读取路径**
+
+```mermaid
+flowchart TB
+    accTitle: 主 KV 与索引 K 在稀疏注意力中的分工
+    accDescr: BF16 主 KV 提供注意力输入，独立的索引 K 提供所选压缩历史位置。
+    P["当前 token 和全局位置"] --> R["训练式 RoPE"]
+    P --> QI["Indexer 的查询、索引键及头权重"]
+    R --> Q["主 Attention 的 Q"]
+    R --> W["增量写入 BF16 主 KV 页"]
+    QI --> IK["BF16 索引 K 页"]
+    QI --> SEL["训练式打分、可见范围和 Top-k"]
+    IK --> SEL
+    SEL -->|"有序压缩历史位置"| S["CANN SparseFlashMla"]
+    W -->|"滑窗及压缩主 KV"| S
+    Q --> S
+```
 
 ### 2.1 RoPE 的位置与舍入
 
@@ -96,9 +154,9 @@ RoPE 用 token 的位置决定 Q 和 K 的旋转角度。K 旋转完成后会写
 
 **训练侧修改点**　训练 RoPE 提供参考。CP 本地从该分段的全局起点索引位置表，段首继续使用整条文本的编号。
 
-后续 1127 实验把等价的旋转合成一个 Triton 核，四卡配对 rollout 从 53.71 降到 47.95 秒/步。 [RoPE 实现与配对计时](DeepSeek%20V4.1%20Flash%20RoPE%20一致性与性能优化.md)
+最新配方在满足 BF16、张量布局和形状约束的路径上用 Triton 融合这段旋转，沿用训练式系数和写回舍入点。其他输入回到训练式未融合分支。 [RoPE 公式、融合条件与单项计时](DeepSeek%20V4.1%20Flash%20RoPE%20一致性与性能优化.md)
 
-[推理 RoPE](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/ops/rope_dsv4.py)
+推理 RoPE `vllm_ascend/ops/rope_dsv4.py`
 
 ### 2.2 BF16 主 KV 与索引键
 
@@ -116,7 +174,7 @@ A5 原生推理使用带 scale 的 FP8 滑窗 KV，压缩 KV 和索引 K 则采�
 
 复核时可以先固定一组选中位置，比较原始和压缩 KV 的读回位型。再恢复索引器的正常选行，比较历史位置集合。这样可以定位是同一行的数值先变了，还是索引器先换了一行。
 
-[缓存规格](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/models/deepseek_v41/cache_config.py) · [BF16 算子封装](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/attention/sparse_flash_mla.py) · [算子 tiling](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp)
+缓存规格 `vllm_ascend/models/deepseek_v41/cache_config.py` · BF16 算子封装 `vllm_ascend/attention/sparse_flash_mla.py` · 算子 tiling `csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp`
 
 ### 2.3 稀疏索引器的打分与选行
 
@@ -136,7 +194,7 @@ Indexer 对当前查询和历史 index K 打分，输出一组供主 Attention �
 
 **训练侧修改点**　训练打分和候选规则提供参考。CP 对有效 Q 按真实前缀选行。物理补齐的 Q 使用融合算子可接受的索引，并由掩码排除在有效评分之外。
 
-[训练式推理索引器](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/ops/dsv41_training_indexer.py) · [训练 CP 实现](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py)
+训练式推理索引器 `vllm_ascend/ops/dsv41_training_indexer.py` · 训练 CP 实现 `fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py`
 
 ### 2.4 大型 BF16 页池的单行写槽
 
@@ -144,31 +202,25 @@ Indexer 对当前查询和历史 index K 打分，输出一组供主 Attention �
 
 #### 训推不一致原因
 
-在独立设备探针里，传给 `npu_scatter_nd_update_sk` 的目标是非零的页内行。实际读回时，新值出现在该物理页第 0 行，目标行没有更新。128 行/页、512 维的受测形状在 32,767 页通过，32,768 和 32,769 页均复现。这定位到旧写算子的边界行为。
+A5 的旧 SK 写入口在此前的独立探针中曾将单行更新写到物理页第 0 行。对应探针使用每页 128 行、512 维的页池，32,768 和 32,769 页均触发。当前 BF16 分支对连续页池的单行更新使用 PA 绝对行写入。
 
 **修改思路**　在已验证的连续 BF16 页池条件下，将二维槽换算成绝对行，复用设备已有的 PA 行写入口。
 
-**推理侧修改点**　以共享底层存储的行视图调用 `DeviceOperator.scatter_cache`。例如每页 128 行，物理槽 `[28, 125]` 对应行号 `28 × 128 + 125 = 3709`。占位请求的无效槽沿用 `-1` 跳过。此处换算依赖连续页池，读索引键时的非连续物理步幅规则见 2.5。
+**推理侧修改点**　连续 BF16 页池的 A5 单行分支以共享底层存储的行视图调用 `DeviceOperator.scatter_cache`。例如每页 128 行，物理槽 `[28, 125]` 对应绝对行 `28 × 128 + 125 = 3709`。无效槽映射为 `-1`。训练式索引器遇到不支持 SK 带步幅写入的非连续页视图时使用物理行写入辅助路径。
 
-**训练侧修改点**　使用固定历史的整段训练前向作参考。原反例修复后，对应位置的 40 层 Attention、FFN 和 block 输出都重新核对了位模式。 [单行写槽与原反例](DeepSeek%20V4.1%20Flash%20性能优化.md)
+**训练侧修改点**　固定历史的整段训练前向提供参照。核对同一个位置的 KV 原始位和下一步 Attention 输出。 [单行写槽探针](DeepSeek%20V4.1%20Flash%20性能优化.md)
 
-[分页写槽代码](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/attention/dsa_v41.py)
+分页写槽代码 `vllm_ascend/attention/dsa_v41.py`
 
 ### 2.5 按物理行读取分页索引键
 
-这项优化处理的是稀疏索引器读取 index K 的方式。比较前后的输入页、读回顺序和打分都一样，开销集中在取数据这一段。
+1127 原生 A5 使用打包索引缓存。最新代码在启用训练式 BF16 索引器后，分别优化分页取键和候选宽度。
 
-#### 性能较差原因
+**融合取键**　图模式 decode 在满足缓存布局和 Triton 条件时，按页表、真实长度和物理步幅直接读取 BF16 索引键，并在同一核内写出 FP32 键。打分继续应用可见范围与候选掩码。其它布局走参考读取路径，在可用时用 `as_strided` 建物理行视图，再用 `index_select` 按逻辑顺序取回 BF16 键。
 
-早期对齐版用「物理页号、页内行号」做二维高级索引。在受测的 A5 设备图上，这会先切出整片有步幅的缓存，再由 AI CPU 做 `Index`。六次 decode 里，这两类操作各出现 48 次。
+**候选宽度**　按模型最大长度与候选块大小给候选缓冲区列数设上界。源层和消费层使用同一列宽。可见长度仍按本步实际请求读取，最终 Top-k 中无效项仍为 `-1`。
 
-**修改思路**　在同一块底层存储上直接定位物理行。页间可能有填充，也可能夹着其他缓存平面，所以页首间距取实际步幅。
-
-**推理侧修改点**　用 `as_strided` 创建保留存储偏移的二维行视图。通过「物理页号 ×（实际页间步幅 ÷ 每行元素数）＋ 页内行号」得到索引，再用一次单轴 `index_select` 取回逻辑顺序的 BF16 键。采用其他布局的缓存走对应读法。切换后，受测设备图里的整片 `Slice` 和 AI CPU `Index` 均为 0 次。
-
-**训练侧修改点**　训练式打分和选行作为参考。八卡 Top32 同历史服务对照中，整批推理从 127.20 降至 92.28 秒，两个对齐版分别通过三步原始 FP32 分数核验。整页读取的早期试验，以及 1127 后续的 Triton 融合读键，见独立文档。 [取键做法、性能与适用条件](DeepSeek%20V4.1%20Flash%20索引键读取优化.md)
-
-[分页索引器](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/ops/dsv41_training_indexer.py) · [分页读取性能记录](DeepSeek%20V4.1%20Flash%20性能优化.md)
+源码为 vLLM Ascend 的 `vllm_ascend/ops/triton/dsv41_index_key_read.py`、`vllm_ascend/ops/dsv41_training_indexer.py` 和 `vllm_ascend/models/deepseek_v41/indexer.py`。 [分页取键代码路径与实测](DeepSeek%20V4.1%20Flash%20索引键读取优化.md)
 
 ### 2.6 CP4 的 BSND 稀疏 Attention
 
@@ -176,24 +228,57 @@ CP4 把一条长序列切成四段，各 rank 只计算本段 Q。分段改变�
 
 #### 训推不一致原因
 
-原生训练 CP4 已有 KV-AllGather。本段 Q 使用汇集后的历史，在 `indexed_sparse_attention` 里经过 `gather`、点积、带 sink 的 softmax 和加权求和。接入融合算子时，如果用本段长度把每一段当成独立序列，本段开头就无法访问上一段的窗口历史。
+1127 已有 KV-AllGather 与 BSND 融合稀疏 Attention。最新路径把真实长度传到 CP 索引器，防止物理补齐改变有效 Q 的候选范围。CANN 前向还要求 Q、原始 KV 和压缩 KV 满足布局要求，分片视图需要在入口整理为连续张量。
 
-**修改思路**　让本段 Q 用到截至本段末尾的全局 KV 前缀，再用右下因果对齐恢复正确的窗口。例如本段从全局位置 128 开始，滑窗宽度为 128，则第一个 Q 可以读位置 1–128。
+**修改思路**　延续本段 Q 访问对应全局 KV 前缀的逻辑，同时校准有效范围和压缩索引坐标。例如本段从全局位置 128 开始、滑窗宽度为 128，第一个 Q 可读位置 1–128。
 
 **推理侧修改点**　推理以分页 KV、页表和稀疏位置调用 `sparse_flash_mla`。窗口、sink 和压缩索引的含义是训练融合前向的参考。
 
 **训练侧修改点**
 
 1. 先融合完整图文 embedding，按压缩和 CP 边界补齐后切段，保存真实长度、全局起点和回答掩码。
-2. 保留本段 Q。沿序列维 AllGather 后，分别截出本段需要的原始 KV 和压缩 KV 前缀，将传入的视图整理为连续的 BSND，其中 B、S、N、D 对应批次、序列、头和头维。
+2. 保留本段 Q。沿序列维 AllGather 后，按本段末尾裁出所需的原始和压缩 KV。训练 CP 的内部索引使用拼接后坐标，进入 BSND 融合算子前换回压缩区相对坐标。Q 和两类 KV 在算子入口整理为连续视图。
 3. 通过 `sparse_flash_mla_metadata` 与 `sparse_flash_mla` 传入这些前缀、压缩 Top-k、滑窗和 sink，得到本段输出和 softmax 的对数归一化量 LSE。
 4. 反向把前向输出、LSE、索引和同一组窗口参数交给 `sparse_flash_mla_grad`，把梯度传回 Q、原始和压缩 KV 以及 sink。
 
-[基线 CP4](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/26542a18060d72a7346571ed69da980938023578/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py) · [最终 CP4](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py) · [训练前反向算子](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/ops/npu/sparse_attention.py)
+基线 CP4 `fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py` · 最终 CP4 `fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py` · 训练前反向算子 `fsdp_turbo/ops/npu/sparse_attention.py`
+
+**CP4 从汇集历史到本段前向与反向**
+
+```mermaid
+sequenceDiagram
+    accTitle: CP4 训练使用全局历史前缀
+    accDescr: 四个 rank 参与 KV AllGather，每个 rank 保留本段 Q，并为融合算子准备所需前缀。
+    participant C as 各 CP rank
+    participant R as 当前 rank
+    participant S as CANN BSND 稀疏注意力
+    C->>R: KV AllGather，四个 rank 均参与
+    Note over R: 保留本段 Q 和全局起点
+    R->>R: 按本段末尾截取所需 KV 前缀
+    R->>R: 按真实长度选行，转换压缩索引坐标
+    R->>S: 连续的 Q、KV，窗口、sink 和稀疏索引
+    S-->>R: 本段输出和 LSE
+    R->>S: 反向使用对应的输出、LSE 和窗口参数
+    S-->>R: Q、原始 KV、压缩 KV 和 sink 梯度
+```
 
 ## 3. mHC
 
 这一章有两个独立变化。第一项统一子层前后的残差混合算术，第二项减少 decode 为满足算子形状要求而补齐的 token 行。
+
+**子层前后的残差混合**
+
+```mermaid
+flowchart TB
+    accTitle: mHC 前处理、子层与后处理
+    accDescr: 前处理产生子层输入和混合系数，后处理接收原残差和子层输出。
+    X["多路残差"] --> P["CANN mHC pre"]
+    P -->|"子层输入"| L["Attention 或 FFN"]
+    L -->|"子层输出"| O["CANN mHC post"]
+    P -->|"供后处理使用的系数"| O
+    X -->|"原残差"| O
+    O --> N["下一组残差"]
+```
 
 ### 3.1 残差混合前后处理
 
@@ -209,7 +294,7 @@ mHC 在 Attention 和 MoE 等子层前后混合多路残差。前处理从多路
 
 **训练侧修改点**　BI 封装按块调用相同的融合前向，保存 premix 等中间状态。反向分别使用 `mhc_pre_sinkhorn_premix_backward` 和 `mhc_post_backward`，将梯度传回残差输入和对应的混合参数。
 
-[推理 mHC](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/ops/batch_invariant_hc.py) · [训练 mHC](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/ops/npu/mhc.py)
+推理 mHC `vllm_ascend/ops/batch_invariant_hc.py` · 训练 mHC `fsdp_turbo/ops/mhc/mhc_ascendc.py`
 
 ### 3.2 小批解码的物理行数
 
@@ -221,15 +306,45 @@ mHC 在 Attention 和 MoE 等子层前后混合多路残差。前处理从多路
 
 **修改思路**　保留训练式算术和有效行输出，缩短小批 decode 为了满足算子要求而补出的行。pre 和 post 有各自的入口条件。
 
-**推理侧修改点**　对已验证的 A5、确定性等级 3、BF16、隐藏维 5,120、四路 mHC 等条件，1–15 行补至 16 行，16–3,072 行按实长执行。比如 4 行补至 16 后只取前 4 行。条件变化时使用既有分块实现。
+**推理侧修改点**　在已验证的 A5、BF16、确定性等级 3、隐藏维 5,120、四路 mHC 等条件下，`1201_1` 的 pre 和 post 均把 1–15 行补到 16 行。最新 pre 改用实际活跃行，post 仍至少 16 行。执行只有一个分块时，两路直接返回裁剪后的连续有效行，省去 `torch.cat`。算子入口及分块回退沿用已对齐的实现。 [Top32 实测与逐位回归](DeepSeek%20V4.1%20Flash%20Top32%20八模块性能对照.md)
 
-**训练侧修改点**　训练仍以 128 行分块并裁掉尾块的填充行，为推理小批路径提供对照。比较时固定有效输入，分别核对 pre 和 post 输出，性能计时只改变物理行数。
+**训练侧修改点**　训练 BI 前处理以 128 行分块并裁掉填充行，为推理提供数值参照。4 活跃行的 A5 图回放探针中，pre 中位数从 83.92 µs 降到 66.79 µs，四路输出的原始位型相同。
 
-[小批分支](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/ops/batch_invariant_hc.py) · [训练分块](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/ops/npu/mhc.py)
+小批分支 `vllm_ascend/ops/batch_invariant_hc.py` · 训练分块 `fsdp_turbo/ops/mhc/mhc_ascendc.py`
+
+**4 个活跃 token 的 mHC 算子输入行数**
+
+```mermaid
+flowchart TB
+    accTitle: 小批解码时 mHC 前后处理使用的物理行数
+    accDescr: 训练 BI 固定分块，1201_1 推理使用至少十六行，最新 Top32 前处理按四个活跃行执行。
+    X["同样的 4 个有效 token"] --> T["训练 BI 前处理<br/>固定块 128 行"]
+    X --> B["1201_1 推理<br/>pre 16 行，post 16 行"]
+    X --> F["最新 Top32 推理<br/>pre 4 行，post 16 行"]
+    T --> O["取回 4 个有效行"]
+    B --> O
+    F --> O
+```
 
 ## 4. MoE
 
 把一个 token 从 router 追到输出，可以依次核对选中的专家 ID、路由权重、未加权的专家输出和通信回收后的合并结果。
+
+**不同的跨卡通信，共同的槽位加权约定**
+
+```mermaid
+flowchart TB
+    accTitle: 训练和推理的 MoE 分派与加权
+    accDescr: 路由产生专家槽和权重，两侧用不同的通信方式收回专家结果，再按源 token 的槽位加权。
+    R["Router 产出专家 ID、权重和原槽顺序"]
+    R --> T["训练 AllToAll 分派<br/>本地专家计算"]
+    R --> I["推理固定 AllGather 分派<br/>本地专家计算"]
+    T --> TR["AllToAll 回收至来源 rank"]
+    I --> IR["还原未加权 BF16 槽<br/>整数 ReduceScatter"]
+    TR --> C["来源侧按原专家槽做 FP32 加权"]
+    IR --> C
+    C --> M["应用路由缩放并合并共享专家输出"]
+```
 
 ### 4.1 Router 输入、专家选择与权重归一化
 
@@ -243,9 +358,9 @@ RMSNorm 输出转 BF16 的时机、gate 的精度、偏置加入的位置，以�
 
 **推理侧修改点**　对齐 RMSNorm 后的 BF16 舍入及 FP32 gate。常规路由的适用分支用训练式稳定 sqrt-softplus 算基础分，用加偏置的分数确定 Top-k ID，然后按 ID 从未加偏置的基础分取权重。归一化用 `aten.sum.dim_IntList`，再按训练规则缩放。哈希路由有独立的分支条件。
 
-**训练侧修改点**　以训练 gate 的输入、打分和归一化顺序为参考。对照同一个 token 的专家 ID 时，同时记录路由权重，再把这组值固定给后续专家与合并测试。
+**训练侧修改点**　对齐模式保留 FP32 gate 权重，并使用分段的稳定 sqrt-softplus 计算。入选权重完成归一化后保留未缩放值，路由缩放移到专家加权回收之后。两侧用同一个输入核对入选 ID、基础权重和缩放位置。
 
-[推理 router](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/ops/fused_moe/router/fused_topk_router.py)
+推理 router `vllm_ascend/ops/fused_moe/router/fused_topk_router.py`
 
 ### 4.2 SwiGLU 截断与共享专家缩放
 
@@ -259,9 +374,9 @@ SwiGLU 截断在 BF16 还是 FP32 执行、激活后何时转回输入 dtype，�
 
 **推理侧修改点**　在命中的 dense/shared 分支中，gate 和 up 按训练顺序转换到 FP32，再做截断和 SwiGLU。适用分支调用 `npu_swiglu`，完成后转回输入 dtype。共享专家按训练顺序完成缩放和参与合并。
 
-**训练侧修改点**　训练激活和共享专家路径作为参考。专家矩阵乘仍走分组 GEMM。常用对照点是激活前后的分量、转回 BF16 后的未加权输出和最终共享贡献。
+**训练侧修改点**　专家矩阵乘仍走分组 GEMM。对齐配方关闭原生融合 clipped SwiGLU 开关，按显式算子和 dtype 配置执行，核对激活后未加权值及最终共享贡献。
 
-[截断与激活](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/ops/activation.py)
+截断与激活 `vllm_ascend/ops/activation.py`
 
 ### 4.3 专家分派和槽位加权合并
 
@@ -279,9 +394,31 @@ SwiGLU 截断在 BF16 还是 FP32 执行、激活后何时转回输入 dtype，�
 2. 将相邻的 BF16 原始位视为 INT32，通过整数 ReduceScatter 归并。一个槽只有一个实际提供方，因此能保留 BF16 位模式，包括负零。
 3. 恢复各槽的 BF16 值，把槽值和路由权重转 FP32，用 `npu_moe_token_unpermute` 按原顺序加权，最后转回 BF16。
 
-**训练侧修改点**　沿用 AllToAll 分派和回收。结果回到 token 来源 rank 后，由训练融合路径完成加权合并。下面的空分片修复保证非空结果仍走这条路径。
+**训练侧修改点**　沿用 AllToAll 分派和回收。专家结果回到 token 来源 rank 后完成融合加权，再按对齐约定缩放并加上共享专家结果。
 
-[推理槽位合并](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/ops/dsv41_graph_moe.py) · [训练分派器](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/blob/6bbc8ded3644618ae30e954db0ac78bc4ff7e13e/fsdp_turbo/distributed/expert_parallel/dispatcher.py)
+对齐版在符合条件的 DP 路径复用同一前向中的路由 token ID，并在小行数的未量化 TP1/PCP1 路径打包 BF16 激活与 FP32 gate，减少 AllGather 次数。最新 Top32 启动配方再打开 `multistream_overlap_shared_expert`。共享专家在辅助流执行，按 router 和分派阶段的事件同步，两路结果沿用对齐版合并顺序。 [Top32 多流配置与实测](DeepSeek%20V4.1%20Flash%20Top32%20八模块性能对照.md)
+
+推理槽位合并 `vllm_ascend/ops/dsv41_graph_moe.py` · 训练分派器 `fsdp_turbo/distributed/expert_parallel/dispatcher.py`
+
+**Top32 推理的共享专家多流**
+
+```mermaid
+sequenceDiagram
+    accTitle: 共享专家流与路由专家执行重叠
+    accDescr: 输入准备先发给辅助流。router 计算完后，门控投影与路由 Top-k 和分派可以重叠。
+    participant M as 路由专家主流
+    participant S as 共享专家辅助流
+    M-->>S: 输入就绪，启动辅助流准备
+    M->>M: 投影得到 router logits
+    M-->>S: router 输出就绪
+    par 路由专家
+        M->>M: Top-k、分派和专家计算
+    and 共享专家
+        S->>S: Gate-Up 并按阶段事件完成余下计算
+    end
+    S-->>M: 返回共享专家结果
+    M->>M: 按对齐版的顺序合并两路输出
+```
 
 ### 4.4 训练端的空专家分片
 
@@ -295,13 +432,31 @@ EP rank 同时有两个角色。它会接收其他 rank 送来的 token 供本�
 
 **推理侧修改点**　用推理的槽位输出和加权次序作参照，空接收与非空返回的触发条件在训练分派器验证。
 
-**训练侧修改点**　`npu_moe_token_permute` 和 `npu_moe_token_unpermute` 分别检查对应索引，只有索引为空的操作才走 eager。双卡反例中一侧接收 232 项，另一侧接收 0 项。修复前 14,848 个 BF16 输出字中有 5,026 个不同，修复后输出、输入梯度和路由权重梯度都逐位相同。
+**训练侧修改点**　`npu_moe_token_permute` 和 `npu_moe_token_unpermute` 分别按各自索引判空。某个 rank 即使没有接到本地专家任务，只要它发出去的 token 有非空返回，就继续用融合路径合并。
 
-[训练修复提交](https://gitcode.com/EliasKaslan/dsv41-fsdp-turbo/commit/191bd21) · [反例复核说明](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
+训练分派器 `fsdp_turbo/distributed/expert_parallel/dispatcher.py` · [历史反例复核说明](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
 ## 5. Engram
 
 这一节针对启用了 Engram 的全专家检查点，比较的是查表表示进入主干之前的门控前向。
+
+**全专家检查点的 Engram 门控**
+
+```mermaid
+flowchart TB
+    accTitle: Engram 查表结果通过门控注入残差
+    accDescr: N-gram 查表后投影为 key 和 value，key 与当前 hidden 共同产生门值。
+    I["有效文本 token 和 n-gram 历史"] --> H["哈希并查表"]
+    H --> K["key 投影"]
+    H --> V["value 投影"]
+    X["当前 hidden"] --> P["hidden × 通道权重 × key<br/>FP32 逐通道乘积"]
+    K --> P
+    P --> D["显式 ATen 末轴 sum<br/>乘 RMS 缩放"]
+    D --> G["按幅度与符号计算 sigmoid<br/>屏蔽无效 token"]
+    G --> A["门值乘 value 并加回 hidden"]
+    V --> A
+    X --> A
+```
 
 ### 5.1 第 1、14 层门控
 
@@ -309,19 +464,37 @@ EP rank 同时有两个角色。它会接收其他 rank 送来的 token 供本�
 
 #### 训推不一致原因
 
-原生推理融合的门控点积和训练的归约顺序不同。通用 BI 还可能接管 `Tensor.sum`，让表面相同的求和走另一个算子。真实权重探针在两层各比较 368,640 个 BF16 元素，原路径分别出现 4 和 23 处位差。
+在 1127 推理路径上，门控的 `Tensor.sum` 可能被 BI 接管，符号判断也使用 `signbit`。训练侧的末轴归约及小于零判断有不同的计算语义。
 
 **修改思路**　将每个位置的门控拆到可直接对照的中间值。依次比较 FP32 乘积、末轴和、经过缩放和符号处理的值、最后的 sigmoid 门值。
 
-**推理侧修改点**　在 FP32 下计算逐通道乘积，显式调用 `aten.sum.dim_IntList` 沿末轴归约。随后按训练规则缩放、处理幅度和符号并执行 sigmoid，最后屏蔽无效 token。真实权重探针中，修复后受测 prefill 和逐词输出均为零位差。
+**推理侧修改点**　全专家的未旋转 BF16 路径启用训练式门控后，用 FP32 逐通道相乘，并显式调用 `aten.sum.dim_IntList` 做末轴归约。随后做 RMS 缩放、幅度和符号处理、sigmoid，并清零无效 token 的门值。
 
-**训练侧修改点**　恢复全量检查点中的两层 Engram，冻结主存查找表，并以训练门控前向为参照。无 Engram 的 Top32 配方没有经过这条门控路径。
+**训练侧修改点**　全专家检查点保留冻结的主存查找表，训练门控提供算术参考。Top32 配方没有 Engram 层。
 
-[Engram 计算](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/models/deepseek_v41/engram/common.py) · [全量模型报告](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
+Engram 计算 `vllm_ascend/models/deepseek_v41/engram/common.py` · [全量模型报告](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
 ## 6. 输出、采样与评分
 
 同一个已选 token 在两端能否得到同一个分数，取决于有效词表、实际生成历史、logprob 实现和标签位置。实际 loss 入口是最终验收的取数点。
+
+**已选 token 的两次独立评分**
+
+```mermaid
+sequenceDiagram
+    accTitle: rollout 与 Actor 各自计算 FP32 logprob
+    accDescr: rollout 保留原始分数，Actor 使用其自身 logits 重放同一 token，真实 loss 入口逐位核对。
+    participant R as rollout
+    participant A as Actor
+    participant L as 实际 loss 入口
+    R->>R: 屏蔽输出占位词并采样，保留原始分数
+    R->>A: 策略版本、已生成 token 和有效回答位置
+    R-->>L: rollout 的 FP32 已选分数
+    A->>A: 自身前向，应用相同输出词表约定
+    A->>A: vLLM V2 评分，CP 各段汇集标量
+    A->>L: 自身可微前向得到的 FP32 分数
+    L->>L: 按回答 mask 逐位置比较原始位型
+```
 
 ### 6.1 有效输出词表
 
@@ -335,9 +508,9 @@ EP rank 同时有两个角色。它会接收其他 rank 送来的 token 供本�
 
 **推理侧修改点**　在 `compute_logits` 将配方的图片占位 ID `129264` 对应的输出 logit 设为负无穷。文本词的归一化分母据此计算。
 
-**训练侧修改点**　Actor 使用同一个输出掩码。算 entropy 时把该词的贡献按零处理，避免以零概率乘负无穷得到非有限值。核对分数时先比目标词 ID 和有效词表掩码。
+**训练侧修改点**　Actor 的对齐路径把语言头的计算 dtype 显式设为 BF16，并使用同一输出掩码。计算 entropy 时把负无穷 logit 的加权贡献按零处理，避免出现非有限值。
 
-[推理词表掩码](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/models/deepseek_v41/vl_model.py)
+推理词表掩码 `vllm_ascend/models/deepseek_v41/vl_model.py`
 
 ### 6.2 采样轨迹与固定历史重放
 
@@ -367,7 +540,7 @@ EP rank 同时有两个角色。它会接收其他 rank 送来的 token 供本�
 
 **训练侧修改点**　向同一入口传入 Actor 自身的连续 logits 和 INT64 目标标签，在满足配置及布局条件时每行返回一个 FP32 分数。一阶反向用 FP32 softmax 计算 `one_hot(label) − softmax(logits)`，乘上游梯度后转回 logits dtype。这样 loss 仍能更新产生这份 logits 的 Actor。
 
-[Actor 评分和反向](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/utils/dsv41_logprob.py)
+Actor 评分和反向 `verl/utils/dsv41_logprob.py`
 
 ### 6.4 CP 本地评分
 
@@ -383,7 +556,7 @@ CP4 前向结束时，每个 rank 已经持有本段 logits。每个位置的已
 
 **训练侧修改点**　全局标签先移一位再切段。例如全局位置 127 的 logits 要给位置 128 的 token 评分，即使两者位于不同的 rank。各 rank 计算本地分数，用 `all_gather_tensor_autograd` 汇集标量结果，并保留反向。通信从每段「token 数 × 词表大小」的 logits 变为每段「token 数」的已选分数。
 
-[CP 本地评分](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/utils/dsv41_logprob.py)
+CP 本地评分 `verl/utils/dsv41_logprob.py`
 
 ### 6.5 真实 loss 入口的零位差验收
 
@@ -397,13 +570,34 @@ CP4 前向结束时，每个 rank 已经持有本段 logits。每个位置的已
 
 **推理侧修改点**　记录生成时的原始 FP32 分数、实际回答位置和使用的策略版本。更新同步后，以新版本生成下一轮回答。
 
-**训练侧修改点**　从实际参与 loss 的带梯度前向取值，按回答 mask 选出有效 token，检查分数有限后逐个核对 FP32 原始位。汇总时记录有效位置数、位差数和分数绝对差。85 步验收使用的就是这一口径。
+**训练侧修改点**　从实际参与 loss 的带梯度前向取值，按回答 mask 选出有效 token，检查分数有限后逐个核对 FP32 原始位。全专家的 `1201_1` 和最新 Top32 各有四个真实更新步的回归。
 
-[验收口径与结果](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
+[最新 Top32 的验收口径和结果](DeepSeek%20V4.1%20Flash%20Top32%20八模块性能对照.md) · [全专家验收方法的历史记录](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
 ## 7. 跨模块与 RL 运行时
 
 每个 RL 步都经历 rollout、Actor 更新和权重交接。设备确定性和权重版本影响相同输入能否在两端复现结果。显存和主存策略则影响各阶段需要多长时间。
+
+**共卡 RL 的休眠、更新、权重同步与唤醒**
+
+```mermaid
+sequenceDiagram
+    accTitle: 共卡 RL 的单步运行时
+    accDescr: rollout 休眠后 Actor 更新，清理训练设备内存后恢复推理权重、同步版本并恢复 KV cache。
+    participant R as rollout worker
+    participant D as RL 调度与同步
+    participant A as Actor ranks
+    R-->>D: 当前策略的回答、分数和位置
+    D->>R: 休眠，交还设备分配
+    D->>A: 带梯度前向和优化器更新
+    A-->>D: 新策略版本和分片归属
+    D->>A: 清理训练设备内存，各 rank 到齐
+    D->>R: 恢复 weights 分配
+    D->>A: 等待唤醒完成，导出各 rank 权重
+    D->>R: 同步实际权重，核对敏感参数
+    D->>R: 恢复 KV cache
+    D->>R: 用新策略执行下一轮 rollout
+```
 
 ### 7.1 通用 BI 注册与确定性等级
 
@@ -411,19 +605,18 @@ CP4 前向结束时，每个 rank 已经持有本段 logits。每个位置的已
 
 #### 训推不一致原因
 
-矩阵乘、归一化与归约可根据形状选择不同的计算路径。若 BI 初始化覆盖了 worker 已设置的 NPU 确定性等级，设备算子也可能再次切换。历史全专家原生实机组读到推理等级 0，验收组读到等级 3。
+矩阵乘、归一化与归约可根据形状选择不同的计算路径。1127 原生配方已开启 BI。版本差异包括显式设置确定性等级 3，以及阻止通用确定性 setter 覆盖这个等级。
 
 **修改思路**　在实际 worker 内核对 BI 注册、环境条件和设备确定性等级。以同一请求改变批大小或顺序，对照实际命中的算子和有效输出。
 
 **推理侧修改点**
 
-- AscendC 扩展可用时，`mm`、`matmul` 优先使用 BI 实现。Triton 可用时，也注册 `addmm`、`bmm` 和 softmax 等对应入口。
-- 通用 FIA 接入 BI 入口，融合 AddRMSNorm 拆成加法和 `npu_rms_norm`。符合条件的尾轴求和用 BI 实现，显式传入 `out` 的调度器求和保留原有写回语义。
-- 启动时保留 worker 已设的确定性等级 3，并核对实际读回值。
+- 两版保留已有的 BI 注册，包括条件命中的矩阵乘、FIA 和归约。1127 A5 对照已经包含显式 `out` 的原生求和回退。
+- 对齐启动配方给 rollout 使用 `Level3NPUWorker`。BI 初始化读到等级 3 时直接保留，避免调用通用 setter 后改变设备算子的分派。
 
 **训练侧修改点**　验收 worker 设置并读回等级 3。视觉 FIA、训练 mHC 和 BSND 稀疏 Attention 的生效条件分别在对应章节说明。
 
-[BI 注册与求和回退](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/batch_invariant.py)
+BI 注册与求和回退 `vllm_ascend/batch_invariant.py`
 
 ### 7.2 全量专家按归属加载
 
@@ -437,9 +630,9 @@ CP4 前向结束时，每个 rank 已经持有本段 logits。每个位置的已
 
 **推理侧修改点**　正式加载入口按节点和 EP 归属接收权重，加载属于本地的专家分片。全量启动要能把接收分片与本地专家 ID 对上。
 
-**训练侧修改点**　专家投影先在 meta 设备描述形状和 dtype，得到 EP 划分后再实体化并读取本地部分。更新后的导出按实际持有的分片组织，接到下一节的权重同步。
+**训练侧修改点**　对齐模式把专家投影先建在 meta 设备，按 EP 划分加载实际持有的专家，并可跳过临时初始化。自定义 FSDP 按子模块优先顺序分片，在实际读取参数的边界解分片，保留混合 dtype 参数的精度归属。
 
-[训练加载与导出实现](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py)
+训练加载与导出实现 `verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py`
 
 ### 7.3 策略更新与敏感权重同步
 
@@ -451,11 +644,11 @@ CP4 前向结束时，每个 rank 已经持有本段 logits。每个位置的已
 
 **修改思路**　保留分片归属和参数 dtype，将同步核验绑定到优化器更新后的策略版本。除了比哈希，还要用接收完成的模型实际生成下一轮。
 
-**推理侧修改点**　每个 worker 经正式接口加载自己所属的节点及 EP 分片。按 worker 和版本核对敏感参数的接收哈希及 dtype，再唤醒模型执行 rollout。
+**推理侧修改点**　各 worker 接收所属的节点与 EP 分片。复核按 worker 和策略版本核对加载后的敏感参数哈希与 dtype。
 
-**训练侧修改点**　按持有的分片导出专家权重，保留 mHC、router、sink 等敏感参数原精度。把导出版本和接收记录对应起来，下一轮用 6.5 的真实 loss 入口口径验证。
+**训练侧修改点**　按持有的分片导出专家权重，保留 mHC、router、sink 等敏感参数的原始精度。机内共卡同步还在唤醒 weights 前后加入 rank 屏障，避免部分训练进程尚未释放分配，另一些已开始唤醒或准备导出。
 
-[训练分片导出](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py) · [权重同步验收](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
+训练分片导出 `verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py` · [权重同步验收](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
 ### 7.4 推理休眠与显存复用
 
@@ -467,11 +660,11 @@ CP4 前向结束时，每个 rank 已经持有本段 logits。每个位置的已
 
 **修改思路**　按实际调用边界计时，分别记录生成和调度、休眠、Actor 更新、权重同步。备份类型按相同硬件和配方对照。
 
-**推理侧修改点**　分配器支持普通主机内存和锁页主机内存备份，训练阶段释放对应设备显存。历史原生实机对照也使用普通主机备份。休眠数据按调用前后的墙钟统计，其中包含卸载和等待。
+**推理侧修改点**　两版均支持普通和锁页主机备份。最新版本把选择集中到 `VLLM_ASCEND_SLEEP_PIN_MEMORY` 并兼容旧开关，同时使用实际字节数调用 ACL 拷贝，检查备份和恢复的返回值。
 
-**训练侧修改点**　RL 调度在推理完成显存交接后进入 Actor 更新。全专家自然 EOS 对照曾观察到大部分整步差值落在休眠窗口。该窗口内各子操作的贡献需要各自的分段证据。
+**训练侧修改点**　调度等推理交还对应设备分配后进入 Actor 更新。对照计时保留生成、休眠、更新和权重同步的阶段边界。
 
-[显存分配器](https://gitcode.com/EliasKaslan/dsv41-vllm-ascend/blob/a45fc71d241b22ce1cef6aa38c5ecf000d4534c3/vllm_ascend/device_allocator/camem.py)
+显存分配器 `vllm_ascend/device_allocator/camem.py`
 
 ### 7.5 Actor 主机内存策略
 
@@ -485,29 +678,36 @@ Actor 的主存访问受到进程页策略和当时内存状态影响。只看�
 
 **推理侧修改点**　推理进程按本身的主机备份和休眠配置执行，计时覆盖生成与休眠两个边界。
 
-**训练侧修改点**　Actor 支持关闭本进程透明大页。85 步自然 EOS 配方同时启用了该选项、CP 本地评分和关闭整层重算。归档的组合结果对应这些实际开关。要得到透明大页单项秒数，需要相同配方下的单变量配对。
+**训练侧修改点**　Actor 提供进程级透明大页开关。FSDPTurbo 还可按分片大小限制梯度卸载时使用的锁页内存。效果取决于实际开关和主存状态，组合实测只报告对应的组合。
 
-[Actor 内存开关](https://gitcode.com/EliasKaslan/dsv41-verl/blob/48b8a2a25d9deb41ac072d5282be01b8c9fedaea/verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py) · [运行时性能记录](DeepSeek%20V4.1%20Flash%20性能优化.md)
+分片锁页限制在 `fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py`。 Actor 内存开关 `verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py` · [运行时性能记录](DeepSeek%20V4.1%20Flash%20性能优化.md)
 
-### 7.6 整层激活重算
+### 7.6 激活重算的配置边界
 
-激活重算控制反向时怎样得到所需的前向中间状态。开重算会减少需要留下的激活，反向到对应层时重新执行前向。
+重算让训练在反向时重新计算指定的前向激活，以降低驻留显存。1127 与最新 Top32 对照均在配方中启用重算，计划包含每层的 FFN 和 Attention。最新 Actor 在开启重算时还为相关层保留共享 Attention 状态，供重算路径使用。
 
-#### 性能较差原因
-
-全 40 层重算会在训练更新里重复大块计算。关闭后可以省去这部分工作，但前向激活要多占一段 HBM，因此需要一起看墙钟和峰值显存。
-
-**修改思路**　在有显存余量的配方上关闭整层重算。同题比较 Actor 更新耗时，并采样该阶段最高单卡显存。推理与训练分时共用设备，最好按阶段解释各自峰值。
-
-**推理侧修改点**　rollout 阶段提供生成时间和显存交接边界，重算配置由 Actor 读取。
-
-**训练侧修改点**　最终性能配方关闭整层激活重算。全量长序列组合对照中，CP 本地评分、关闭 Actor 透明大页和关闭整层重算一起启用后，训练更新阶段从 76.73 秒降到 65.75 秒。三个采样节点的最高单卡训练显存从 57,814 升到 83,942 MiB。匹配其余配置、只切换重算的 R181 → R19 对照中，后面三个同题步的训练更新从 69.85 降到 65.75 秒。
-
-[长序列性能与显存实测](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
+源码为 verl 的 `verl/workers/engine/fsdp/fsdp_turbo_dsv41_impl.py` 和 `examples/grpo_trainer/run_deepseek_v41_top64_grpo_fsdp_turbo_npu.sh`。早期全量长序列的关闭重算收益属于对应历史配置。 [历史重算及显存对照](DeepSeek%20V4.1%20Flash%20全量模型训推一致性技术报告.md)
 
 ## 8. 复核与消融
 
 从 loss 入口看到位差时，可以沿数据流找出**第一个不同的中间值**。下面的顺序适合固定同一条图文历史做逐项核对。
+
+**零位差复核和性能归因的检查路径**
+
+```mermaid
+flowchart TB
+    accTitle: 首个数值差异与性能归因的验证路径
+    accDescr: 固定版本与负载后，分别检查首个不同张量和各阶段计时。
+    C["固定代码、策略版本、输入与真实长度"] --> D{"当前核验目标"}
+    D -->|"首个位差"| I["先对输入 ID、回答与 mask"]
+    I --> A["依次核对 RoPE、KV 写槽、选行及注意力"]
+    A --> X["核对 mHC 有效行与 MoE 槽位"]
+    X --> L["在实际 loss 入口检查 FP32 位型<br/>并复验更新后的下一轮"]
+    D -->|"性能归因"| P["用 1127 跑原生基线及各单模块"]
+    P --> O["以 1201_1 为参照计时独立优化"]
+    O --> T["同卡对照 Rollout、Actor、同步和整步"]
+    T --> S["对保留的组合做独立严格回归"]
+```
 
 1. **输入与版本。** 核对原图、展开 ID、图像跨度、回答 token、回答 mask 和策略版本。输入及权重都对应到同一条样本后，再进入逐层比较。
 2. **Attention。** 先对比位置和 RoPE 后的 Q/K，再读回刚写入的 KV 槽。确认索引器选中的历史 ID，最后比较主 Attention 的输出。读键、写槽、打分和 Attention 前向各有不同的核验点。
@@ -518,4 +718,6 @@ Actor 的主存访问受到进程页策略和当时内存状态影响。只看�
 
 固定历史服务可以在相同 token 上比较推理。真实在线 RL 另外记录 rollout、Actor 更新、权重同步与整步墙钟，必要时再拆出休眠。算子设备时间和在线墙钟各有自己的计时范围，组合收益按组合报告。
 
-[性能复盘](DeepSeek%20V4.1%20Flash%20性能优化.md) · [适配时间线](训推一致性实践-适配时间线.md)
+同卡 Top32 在 1,024 输入、512 输出的固定负载下，1127、`1201_1`、最新优化版的 Rollout 暖步均值分别为 13.45、22.42、20.71 秒，整步分别为 132.31、159.65、146.42 秒。完整对齐版后的两项优化合计追回 1.71 秒 Rollout。 [十组消融和优化实测](DeepSeek%20V4.1%20Flash%20Top32%20八模块性能对照.md)
+
+[历史性能复盘](DeepSeek%20V4.1%20Flash%20性能优化.md) · [适配时间线](训推一致性实践-适配时间线.md)
