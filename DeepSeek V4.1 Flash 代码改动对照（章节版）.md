@@ -95,40 +95,19 @@ flowchart TB
     classDef check fill:#fff4d9,stroke:#b57b25,color:#432e0c
 ```
 
-| 阶段 | 输入 | 代码做什么 | 产物 |
-| --- | --- | --- | --- |
-| 聊天模板 | 带角色的消息、文本块和图片块 | 图片块替换为 `<｜deepseek_image｜>`，同一消息的内容块用双换行 `\n\n` 连接。V4.1 的 `encode_messages` 加 BOS、角色标记和当前模式的助手生成前缀。 | 渲染文本 `rendered_text`。tokenizer 将它编码为紧凑 ID，每张图对应一个占位 ID。 |
-| 图像 processor | 采集阶段解码的原图 RGB 和检查点参数 | 按宽高比、最少像素约束、patch 尺寸和图像 token 预算计算目标尺寸。普通图片等比例缩放并以灰边补齐，超宽分支直接缩放。像素除以 255，按 `(x − 0.5) / 0.5` 归一化，转 BF16，再按行切成 ViT patch。 | BF16 `patches`、ViT patch 网格，以及视觉对齐器输出对应的 LLM 网格。 |
-| token 展开 | 紧凑提示中的图片占位、该图的 LLM 网格 | 按网格把单个占位展开为起始位置、各行图像位置和行分隔、结束位置。所有图像位置沿用同一图片 token ID，角色另外写入类型数组。 | 展开后的 `input_ids` 和图片跨度。推理侧保存每图 `types`，训练侧保存 `token_types` 和带起点的 `ImageInput`。 |
-
-ViT 网格由目标像素尺寸除以 patch 尺寸得到。LLM 网格的每个轴取 `ceil(ViT 网格维度 / 视觉下采样比例)`。图像 processor 根据这个网格预留位置，视觉塔和对齐器随后才计算这些位置的 embedding。
-
-**展开示例**　如果一张图的 LLM 网格为 2 行 × 3 列，占位长度为 `H × (W + 1) + 2 = 10`。各位置的 token ID 都是该配方的图片占位 ID `129264`，下面展示的是它们的**类型**。
-
-```text
-IMAGE_START
-IMAGE IMAGE IMAGE IMAGE_NEW_LINE
-IMAGE IMAGE IMAGE IMAGE_NEW_LINE
-IMAGE_END
-```
-
-ViT 和视觉对齐器生成的特征按行填入 `IMAGE` 位置，起始、换行和结束位置填入各自的学习向量。模板中的双换行分隔消息内容块，`IMAGE_NEW_LINE` 分隔展开后的图像网格行。
+图文前缀决定首个回答 token 的位置，也是两侧比较回答 logprob 的起点。
 
 #### 训推不一致原因
 
-模板的换行或助手前缀变化会改变文本 ID 和生成起点。提前缩放图片可能改变输入 patch，跨过网格或 token 预算边界时还会改变占位展开长度。即使两侧总长度相同，图像起点或 token 类型不同也会让同一个位置拿到不同 embedding。
+1127 的通用取图入口可能提前缩放图片，改变输入 patch，跨过网格边界时还会改变图像 token 的数量。模板的换行或助手前缀有差异时，回答起点也可能偏移。
 
-**1127 基线**　在数据过滤和单轮 agent loop 取图时走数据集的通用入口，图片可先经过 `qwen_vl_utils` 的尺寸处理。紧凑提示发给 vLLM、训练侧展开占位的分工在 1127 已经存在，由专用 `deepseek_v41_vl_single_turn` 衔接。
+**修改思路**　两侧复用同一份原图和模板文本，重点核对图像跨度和首个回答位置。
 
-**最新代码**　数据过滤和取图优先调用 `DeepSeekV41VLProcessor.process_multi_modal_info`，读取图片只负责解码为 RGB，尺寸和 patch 交给 V4.1 自己的规则处理。推理端收到紧凑 ID 和原图，通过 vLLM 的 `PromptReplacement` 展开，再生成回答。训练端由 `single_turn_agent` 调用 `prepare_training_prompt`，复用同一份 `rendered_text` 和原图，把 rollout 实际返回的回答 ID 拼到展开前缀后，再将合并的序列、回答 mask、未补齐坐标下的图像起点及 `token_types` 交给 Actor。
+**推理侧修改点**　rollout 接收原始 RGB，由 V4.1 processor 决定图像尺寸。
 
-**核对顺序**　先比渲染文本与紧凑 ID，再比原图、BF16 patches、两类网格、展开 ID 和图像起点。若无补齐的展开前缀长度为 `P`，首个回答 token 位于从 0 计数的索引 `P`，由前一位置的 logits 评分。回归按实际回答 mask 对齐这些位置的原始 FP32 logprob。
+**训练侧修改点**　数据过滤和取图优先走 V4.1 专用入口。Actor 按实际回答 ID 重放，并保留图像起点、token 类型和回答掩码。
 
-**源码入口**
-
-- 模板和紧凑提示见 verl 的 `verl/utils/tokenizer/deepseek_v41_vl.py`、`verl/utils/tokenizer/deepseek.py`，以及 vLLM Core 的 `vllm/tokenizers/deepseek_v41_encoding.py`。
-- 推理图像处理和占位替换见 `vllm/models/deepseek_v41/common/mm_preprocess.py`。
-- 训练图像处理及占位展开见 `fsdp_turbo/models/deepseek/deepseek_v41/image_processor.py`，单轮回放与元数据交接见 `verl/experimental/agent_loop/single_turn_agent_loop.py`。
+图文输入入口 `verl/utils/tokenizer/deepseek_v41_vl.py` · 推理占位展开 `vllm/models/deepseek_v41/common/mm_preprocess.py` · 训练回放 `verl/experimental/agent_loop/single_turn_agent_loop.py`
 
 ### 1.2 视觉线性投影
 
